@@ -7,6 +7,7 @@ Run from the repository root:
 
 from __future__ import annotations
 
+import hmac
 import sys
 import tempfile
 from pathlib import Path
@@ -17,6 +18,7 @@ sys.path.insert(0, str(ROOT / "src"))
 import pandas as pd
 import streamlit as st
 
+from diw.config import load_settings
 from diw.generation import GenerationError
 from diw.parsing import DocumentParseError
 from diw.pipeline import Workbench, section_outline
@@ -46,7 +48,25 @@ def get_workbench() -> Workbench:
     return Workbench()
 
 
+def _gate(password: str) -> bool:
+    if not password:
+        return True
+    if st.session_state.get("authed") is True:
+        return True
+    st.subheader("Sign in")
+    entered = st.text_input("Password", type="password")
+    if st.button("Unlock"):
+        if hmac.compare_digest(entered.encode(), password.encode()):
+            st.session_state["authed"] = True
+            st.rerun()
+        st.error("Wrong password.")
+    return False
+
+
 def main() -> None:
+    settings = load_settings()
+    if not _gate(settings.app_password):
+        return
     workbench = get_workbench()
     st.title("Document Intelligence Workbench")
     st.caption(

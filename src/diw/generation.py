@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 
 import httpx
 
+from diw.secrets import redact
 from diw.textutil import quote_in_text
 from diw.types import Chunk, Citation, Hit
 
@@ -67,25 +69,45 @@ def model_unavailable(exc: Exception) -> bool:
     return status in (400, 404) and "model" in text
 
 
-def safe_error(exc: Exception) -> str:
-    message = str(exc)
-    message = re.sub(r"gsk_[A-Za-z0-9]+", "gsk_[redacted]", message)
-    message = re.sub(r"xai-[A-Za-z0-9_\-]+", "xai-[redacted]", message)
-    message = re.sub(r"Bearer\s+\S+", "Bearer [redacted]", message, flags=re.I)
+def safe_error(exc: Exception, secrets: list[str] | None = None) -> str:
+    message = redact(str(exc), secrets)
     if len(message) > 500:
         message = message[:500] + "…"
     return f"{type(exc).__name__}: {message}"
 
 
+def retryable(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status in {408, 409, 429, 500, 502, 503, 504}:
+        return True
+    text = str(exc).lower()
+    return any(token in text for token in ("rate limit", "timed out", "timeout", "overloaded", "temporarily"))
+
+
+def limit_text(text: str, limit: int, label: str) -> str:
+    cleaned = text.strip()
+    if len(cleaned) > limit:
+        raise GenerationError(f"{label} is longer than {limit} characters.")
+    return cleaned
+
+
 class GroqChatLLM:
     """Groq chat completions. Tries fallback model ids when the account cannot call one."""
 
-    def __init__(self, api_key: str, model: str, fallbacks: list[str]) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        fallbacks: list[str],
+        *,
+        timeout: float = 60,
+    ) -> None:
         if not api_key:
             raise GenerationError("GROQ_API_KEY is not set. Copy .env.example to .env and add a key.")
         from groq import Groq
 
-        self.client = Groq(api_key=api_key)
+        self._secrets = [api_key]
+        self.client = Groq(api_key=api_key, timeout=timeout, max_retries=0)
         self.models = _dedupe([model, *fallbacks])
         self.last_model = self.models[0]
 
@@ -112,12 +134,14 @@ class GroqChatLLM:
                     except Exception as retry:
                         exc = retry
                 last = exc
+                if _unauthorised(exc):
+                    raise GenerationError("Groq rejected the API key.") from exc
                 if model_unavailable(exc):
                     continue
-                raise GenerationError(safe_error(exc)) from exc
+                raise GenerationError(safe_error(exc, self._secrets)) from exc
         raise GenerationError(
             "No configured Groq model is available on this account. "
-            f"Tried {', '.join(self.models)}. Last error: {safe_error(last) if last else 'unknown'}"
+            f"Tried {', '.join(self.models)}. Last error: {safe_error(last, self._secrets) if last else 'unknown'}"
         )
 
     def _once(self, model, messages, temperature, max_tokens, json_mode) -> str:
@@ -129,12 +153,13 @@ class GroqChatLLM:
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        kwargs["messages"] = _redact_messages(messages, self._secrets)
         try:
-            completion = self.client.chat.completions.create(**kwargs)
+            completion = _with_retries(lambda: self.client.chat.completions.create(**kwargs))
         except Exception as exc:
             if "temperature" in str(exc).lower():
                 kwargs.pop("temperature", None)
-                completion = self.client.chat.completions.create(**kwargs)
+                completion = _with_retries(lambda: self.client.chat.completions.create(**kwargs))
             else:
                 raise
         message = completion.choices[0].message
@@ -155,6 +180,7 @@ class OpenAICompatibleLLM:
         self.model = model
         self.provider = provider
         self.last_model = model
+        self._secrets = [api_key]
 
     def complete(
         self,
@@ -172,6 +198,7 @@ class OpenAICompatibleLLM:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        payload["messages"] = _redact_messages(messages, self._secrets)
         try:
             response = httpx.post(
                 f"{self.base_url}/chat/completions",
@@ -193,7 +220,9 @@ class OpenAICompatibleLLM:
         except GenerationError:
             raise
         except Exception as exc:
-            raise GenerationError(safe_error(exc)) from exc
+            if _unauthorised(exc):
+                raise GenerationError(f"{self.provider} rejected the API key.") from exc
+            raise GenerationError(safe_error(exc, self._secrets)) from exc
 
 
 def build_llm(settings):
@@ -206,7 +235,12 @@ def build_llm(settings):
         )
     if settings.llm_provider != "groq":
         raise GenerationError(f"Unknown DIW_LLM_PROVIDER '{settings.llm_provider}'. Use groq or xai.")
-    return GroqChatLLM(settings.groq_api_key, settings.groq_model, settings.groq_fallbacks)
+    return GroqChatLLM(
+        settings.groq_api_key,
+        settings.groq_model,
+        settings.groq_fallbacks,
+        timeout=settings.groq_timeout,
+    )
 
 
 _CHAT_SYSTEM = """You answer questions about one document. The only evidence you may use is the source excerpts in the user message. Each excerpt starts with an id such as [c003].
@@ -247,6 +281,8 @@ class GroundedGenerator:
         question = question.strip()
         if not question:
             raise GenerationError("Enter a question.")
+        if len(question) > 4000:
+            raise GenerationError("Question is longer than 4000 characters.")
         if not hits:
             return ChatResult(
                 text="The document does not state this. Nothing was retrieved.",
@@ -271,6 +307,22 @@ class GroundedGenerator:
         ]
         raw = self.llm.complete(messages, temperature=0.1, max_tokens=1200)
         text, citations, unknown = resolve_citations(raw, hits)
+        warnings: list[str] = []
+        if not citations and "does not state" not in text.lower():
+            repaired = self.llm.complete(
+                messages
+                + [
+                    {"role": "assistant", "content": raw},
+                    {
+                        "role": "user",
+                        "content": "Rewrite the answer so every factual sentence ends with a source id such as [c000]. Use only ids from Sources. Do not add facts.",
+                    },
+                ],
+                temperature=0.0,
+                max_tokens=1200,
+            )
+            text, citations, unknown = resolve_citations(repaired, hits)
+            warnings.append("The first answer had no citations, so it was rewritten against the same sources.")
         return ChatResult(
             text=text,
             citations=citations,
@@ -278,6 +330,7 @@ class GroundedGenerator:
             unknown_citations=unknown,
             hits=hits,
             model=getattr(self.llm, "last_model", ""),
+            warnings=warnings,
         )
 
     def summarise(self, chunks: list[Chunk], *, filename: str, focus: str = "") -> ExtractResult:
@@ -285,6 +338,7 @@ class GroundedGenerator:
 
         if not chunks:
             raise GenerationError("This document has no chunks to summarise.")
+        focus = limit_text(focus, 4000, "Instruction") if focus.strip() else ""
         packed, truncated = pack_chunks(chunks, self.context_chars, prefer_tables=True)
         warnings = []
         if truncated:
@@ -301,7 +355,7 @@ class GroundedGenerator:
         return result
 
     def extract(self, chunks: list[Chunk], instruction: str, *, filename: str, hits: list[Hit]) -> ExtractResult:
-        instruction = instruction.strip() or "Extract the key facts a reviewer would check."
+        instruction = limit_text(instruction, 4000, "Instruction") or "Extract the key facts a reviewer would check."
         # Retrieved hits first, then any table the retriever missed, inside the char budget.
         ordered = _merge_hits_and_tables(hits, chunks)
         packed, truncated = pack_chunks(ordered, self.context_chars, prefer_tables=True)
@@ -651,6 +705,35 @@ def _recover_text(reasoning: str, json_mode: bool) -> str:
     raise GenerationError(
         "The model returned reasoning but no final answer. Increase max tokens or switch GROQ_MODEL."
     )
+
+
+def _redact_messages(messages: list[dict[str, str]], secrets: list[str]) -> list[dict[str, str]]:
+    return [{"role": message["role"], "content": redact(str(message.get("content") or ""), secrets)} for message in messages]
+
+
+def _with_retries(call, attempts: int = 3):
+    delay = 0.4
+    last: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            return call()
+        except Exception as exc:
+            last = exc
+            if attempt + 1 >= attempts or not retryable(exc) or _unauthorised(exc) or model_unavailable(exc):
+                raise
+            time.sleep(delay)
+            delay *= 2
+    if last:
+        raise last
+    raise GenerationError("The model request failed.")
+
+
+def _unauthorised(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status in {401, 403}:
+        return True
+    text = str(exc).lower()
+    return "invalid api key" in text or "invalid_api_key" in text
 
 
 def _json_rejected(exc: Exception) -> bool:

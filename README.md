@@ -92,15 +92,17 @@ For extract mode, use the "Key fields" preset. The fee table under the answer sh
 
 `GROQ_MODEL` defaults to `llama-3.3-70b-versatile`, which Groq still serves on enterprise accounts. Developer accounts have received a decommissioned-model error for that id since 16 August 2026. The client then tries `GROQ_MODEL_FALLBACKS`: `qwen/qwen3.8-27b`, then `openai/gpt-oss-120b`. The answer caption shows which id actually ran. Set `GROQ_MODEL` to the fallback directly if you want to skip the failed first call.
 
-## What I would harden for production
+## Production controls in this repo
 
-- Run Docling in a worker queue with a page-level time budget and a dead-letter page, instead of inside the Streamlit process.
-- Store PDFs in object storage and vectors in a service that can filter by tenant and document id. The `.npy` index is there so the demo restarts cleanly, not so it can be shared.
-- Keep Docling's provenance boxes and render a highlighted page image. The coordinates are available on each item. This demo stops at page and section because a wrong box is worse than no box.
-- Require a citation on every extracted field before it is shown as final, and send low-confidence OCR pages to review.
-- Pin model weights, redact secrets and account numbers before the prompt, and cap tokens per tenant.
-- Turn the three questions above into a checked set with gold chunk ids, and fail a release when hit rate or citation precision drops.
-- Add auth on the app. Nothing here is multi-user.
+- Groq calls time out (`DIW_GROQ_TIMEOUT`, default 60s), do not use the SDK's hidden retries, and retry only rate limits and 5xx. A 401 becomes "Groq rejected the API key" with the key redacted.
+- Prompts and error strings are scrubbed for `gsk_…`, bearer tokens, and the configured key before they leave the process.
+- Questions and extract instructions are capped at 4000 characters. Uploads are capped at 30 MB and 30 pages.
+- Index writes are atomic. Document ids are hex only, so a path cannot escape `data/index`.
+- An answer with no citation is rewritten once against the same retrieved chunks.
+- Set `DIW_APP_PASSWORD` before binding the app to anything other than localhost. The check uses `hmac.compare_digest`.
+- `scripts/eval_live.py` asks the three sample questions on Groq and checks that the cited chunk contains the fact.
+
+Still outside this process, and required before a real multi-user deployment: a worker queue for Docling, object storage, a tenant-scoped vector database, and per-tenant token quotas. The page highlight and the checked questions are already here.
 
 ## Layout
 

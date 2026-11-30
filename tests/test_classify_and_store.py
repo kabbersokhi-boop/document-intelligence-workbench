@@ -35,6 +35,8 @@ def test_workspace_roundtrip_and_search(tmp_path):
         max_pages=5,
         max_upload_mb=5,
         context_chars=4000,
+        groq_timeout=30,
+        app_password="",
     )
     bench = Workbench(settings, embedder=HashEmbedder(), reranker=None, llm=object())
     record = bench.index_parsed(agreement_blocks(), filename="services_agreement.pdf", page_count=3)

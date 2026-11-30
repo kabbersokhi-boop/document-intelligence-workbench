@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 from pathlib import Path
 
 import numpy as np
 
 from diw.retrieval import HybridRetriever, build_bm25
 from diw.types import DocumentRecord, Hit
+
+_DOC_ID = re.compile(r"^[a-f0-9]{8,32}$")
 
 
 class DocumentIndex:
@@ -39,14 +43,26 @@ class Workspace:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def path_for(self, doc_id: str) -> Path:
-        return self.root / doc_id
+        if not _DOC_ID.fullmatch(doc_id):
+            raise ValueError("Invalid document id.")
+        folder = self.root / doc_id
+        if folder.resolve().parent != self.root.resolve():
+            raise ValueError("Invalid document id.")
+        return folder
 
     def save(self, record: DocumentRecord, embeddings: np.ndarray) -> None:
         folder = self.path_for(record.doc_id)
         folder.mkdir(parents=True, exist_ok=True)
-        payload = record.to_dict()
-        (folder / "document.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        np.save(folder / "embeddings.npy", np.asarray(embeddings, dtype=np.float32))
+        array = np.asarray(embeddings, dtype=np.float32)
+        vector_tmp = folder / "embeddings.write.npy"
+        np.save(vector_tmp, array)
+        # np.save keeps a single .npy suffix when the path already ends in .npy.
+        written = vector_tmp if vector_tmp.exists() else Path(str(vector_tmp) + ".npy")
+        os.replace(written, folder / "embeddings.npy")
+        payload = json.dumps(record.to_dict(), indent=2).encode("utf-8")
+        document_tmp = folder / "document.json.tmp"
+        document_tmp.write_bytes(payload)
+        os.replace(document_tmp, folder / "document.json")
 
     def load(self, doc_id: str) -> DocumentIndex:
         folder = self.path_for(doc_id)

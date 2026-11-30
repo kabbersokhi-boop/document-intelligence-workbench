@@ -40,6 +40,8 @@ class Settings:
     max_pages: int
     max_upload_mb: int
     context_chars: int
+    groq_timeout: float
+    app_password: str
 
     @property
     def upload_dir(self) -> Path:
@@ -74,4 +76,6 @@ def load_settings() -> Settings:
         max_pages=int(os.environ.get("DIW_MAX_PAGES", "30")),
         max_upload_mb=int(os.environ.get("DIW_MAX_UPLOAD_MB", "30")),
         context_chars=int(os.environ.get("DIW_CONTEXT_CHARS", "24000")),
+        groq_timeout=float(os.environ.get("DIW_GROQ_TIMEOUT", "60")),
+        app_password=os.environ.get("DIW_APP_PASSWORD", ""),
     )
