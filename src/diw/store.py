@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -84,6 +85,30 @@ class Workspace:
         target = folder / name
         os.replace(temporary, target)
         return target
+
+    @contextmanager
+    def cloud_access_lock(self):
+        import fcntl
+
+        with (self.root / ".cloud-access.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def cloud_approved(self, record: DocumentRecord) -> bool:
+        approval = self.path_for(record.doc_id) / "cloud-approval"
+        try:
+            return approval.read_text(encoding="ascii").strip() == record.sha256
+        except (OSError, UnicodeError):
+            return False
+
+    def set_cloud_approval(self, record: DocumentRecord, approved: bool) -> None:
+        approval = self.path_for(record.doc_id) / "cloud-approval"
+        if approved:
+            temporary = approval.with_suffix(".tmp")
+            temporary.write_text(record.sha256, encoding="ascii")
+            os.replace(temporary, approval)
+        else:
+            approval.unlink(missing_ok=True)
 
     def load(self, doc_id: str) -> DocumentIndex:
         folder = self.path_for(doc_id)

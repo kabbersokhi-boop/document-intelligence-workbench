@@ -3,14 +3,15 @@
 The rest of the system sees ParsedBlock only. Docling is imported lazily so
 unit tests of chunking and retrieval do not load Torch.
 
-Failure policy: convert the whole PDF first. If that throws, or if it yields
-almost no text, convert page by page and keep going. A bad page becomes a
-warning, not a failed upload.
+Straightforward pages in long digital PDFs can use the PDF text layer.
+Scans, tables and other layouts use bounded Docling conversion with retries
+on individual pages. Each page gets an explicit reading outcome.
 """
 
 from __future__ import annotations
 
 import os
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -41,6 +42,8 @@ class ParseResult:
     pages_processed: int = 0
     pages_blank: list[int] = field(default_factory=list)
     pages_ocr: list[int] = field(default_factory=list)
+    page_status: dict[int, str] = field(default_factory=dict)
+    page_methods: dict[int, str] = field(default_factory=dict)
 
 
 class DoclingParser:
@@ -95,15 +98,23 @@ class DoclingParser:
                 + _format_pages(both)
                 + "."
             )
-        runs = group_page_runs(limited, set(ocr_required))
+        status(f"Checking the layout of {limited} pages")
+        digital, empty = inspect_pdf_pages(path, limited, fast=limited >= 30)
+        runs = layout_runs(limited, set(ocr_required), digital.keys() | empty)
         self._converter = None
         self._active_ocr = None
 
-        status(f"Parsing {path.name} with Docling ({limited} page{'s' if limited != 1 else ''})")
-        blocks: list[ParsedBlock] = []
+        blocks = [block for page_blocks in digital.values() for block in page_blocks]
+        methods = {number: "PDF text layer" for number in digital}
+        if digital:
+            status(f"Read {len(digital)} of {limited} pages directly from the PDF text layer")
         failed: list[int] = []
         figures = 0
         for use_ocr, start, end in runs:
+            span_label = str(start) if start == end else f"{start}–{end}"
+            status(f"Reading layout on page{'s' if start != end else ''} {span_label} of {limited}")
+            for number in range(start, end + 1):
+                methods[number] = "Docling layout + OCR" if use_ocr else "Docling layout"
             full_page = use_ocr and any(
                 number in image_pages and counts.get(number, 0) >= _TEXT_LAYER_MIN
                 for number in range(start, end + 1)
@@ -123,8 +134,21 @@ class DoclingParser:
             failed.extend(page_failed)
             figures += page_figures
 
-        supplement_missing_layout(path, blocks, limited, warnings)
-        blank = blank_pages(blocks, limited, failed)
+        supplement_missing_layout(path, blocks, limited, warnings, skip=digital.keys() | empty)
+        blocks.sort(key=lambda block: block.page)
+        readable = {block.page for block in blocks if _alphanumeric([block])}
+        page_status = {}
+        for number in range(1, page_count + 1):
+            if number in readable:
+                page_status[number] = "readable"
+            elif number in empty:
+                page_status[number] = "blank"
+            elif number > limited or (not self.ocr and counts[number] < _TEXT_LAYER_MIN and number not in failed):
+                page_status[number] = "unprocessed"
+            else:
+                page_status[number] = "failed"
+        blank = sorted(empty)
+        failed = [number for number, outcome in page_status.items() if outcome == "failed"]
         warnings.append(
             f"Coverage: total={page_count} processed={limited} failed={len(failed)} "
             f"blank={len(blank)} ocr_required={len(ocr_required)}."
@@ -147,6 +171,8 @@ class DoclingParser:
             pages_processed=limited,
             pages_blank=blank,
             pages_ocr=ocr_required,
+            page_status=page_status,
+            page_methods=methods,
         )
 
     def _set_ocr(self, use_ocr: bool, *, full_page: bool = False) -> None:
@@ -528,6 +554,75 @@ def group_page_runs(page_count: int, ocr_pages: set[int]) -> list[tuple[bool, in
     return runs
 
 
+def layout_runs(page_count: int, ocr_pages: set[int], bypassed: set[int]) -> list[tuple[bool, int, int]]:
+    runs = []
+    for use_ocr, start, end in group_page_runs(page_count, ocr_pages):
+        first = start
+        for number in range(start, end + 2):
+            if number in bypassed or number == end + 1:
+                if first < number:
+                    runs.append((use_ocr, first, number - 1))
+                first = number + 1
+    return runs
+
+
+def inspect_pdf_pages(path: Path, limit: int, *, fast: bool) -> tuple[dict[int, list[ParsedBlock]], set[int]]:
+    """Read clearly single-column text pages directly. Defer other layouts to Docling."""
+    import pypdfium2 as pdfium
+    from pypdfium2 import raw
+
+    fast_pages = {}
+    empty = set()
+    with pdfium.PdfDocument(str(path)) as pdf:
+        for number in range(1, limit + 1):
+            with closing(pdf[number - 1]) as page:
+                objects = list(page.get_objects(max_depth=1))
+                if raw.FPDFPage_GetAnnotCount(page):
+                    continue
+                if not objects:
+                    empty.add(number)
+                elif fast and all(obj.type == raw.FPDF_PAGEOBJ_TEXT for obj in objects):
+                    blocks = _plain_digital_blocks(page, objects, number)
+                    if blocks:
+                        fast_pages[number] = blocks
+    return fast_pages, empty
+
+
+def _plain_digital_blocks(page, objects, number: int) -> list[ParsedBlock]:
+    if page.get_rotation() or len(objects) < 2 or len(objects) > 60:
+        return []
+    width, height = page.get_size()
+    if tuple(page.get_bbox()) != (0, 0, width, height):
+        return []
+    if any(abs(obj.get_matrix().b) > .001 or abs(obj.get_matrix().c) > .001 for obj in objects):
+        return []
+    bounds = sorted((obj.get_bounds() for obj in objects), key=lambda box: -box[3])
+    if any(a[1] <= b[3] for a, b in zip(bounds, bounds[1:])):
+        return []
+    main_left = bounds[1][0]
+    centered_title = bounds[0][0] > main_left + 3 and abs((bounds[0][0] + bounds[0][2]) / 2 - width / 2) < 12
+    aligned = bounds[1:] if centered_title else bounds
+    if any(abs(box[0] - main_left) > 4 for box in aligned):
+        return []
+    with closing(page.get_textpage()) as text_page:
+        lines = [line.strip() for line in text_page.get_text_bounded().splitlines() if line.strip()]
+        if len(lines) != len(bounds) or any("�" in line for line in lines):
+            return []
+        blocks = []
+        body_height = min(top - bottom for _, bottom, _, top in bounds)
+        for index, (left, bottom, right, top) in enumerate(bounds):
+            line = text_page.get_text_bounded(left - 1, bottom - 1, right + 1, top + 1).strip()
+            # Inconsistent reading order or fragmented rows can indicate columns or a table.
+            if line != lines[index] or not any(character.isalnum() for character in line):
+                return []
+            heading = index < len(bounds) - 1 and top - bottom > body_height * 1.25 and len(line) <= 100
+            level = 1 if index == 0 and centered_title else 2
+            box = {"page": number, "x0": left / width, "y0": (height - top) / height,
+                   "x1": right / width, "y1": (height - bottom) / height}
+            blocks.append(ParsedBlock("heading" if heading else "text", line, number, level=level, boxes=[box]))
+    return blocks
+
+
 def page_text_counts(path: Path, page_count: int) -> dict[int, int]:
     import pypdfium2 as pdfium
 
@@ -589,7 +684,7 @@ def blank_pages(blocks: list[ParsedBlock], processed: int, failed: list[int]) ->
     return blank
 
 
-def supplement_missing_layout(path: Path, blocks: list[ParsedBlock], page_count: int, warnings: list[str]) -> None:
+def supplement_missing_layout(path: Path, blocks: list[ParsedBlock], page_count: int, warnings: list[str], *, skip=()) -> None:
     """Recover text-layer lines Docling dropped.
 
     A grid is added only when character positions line up into columns and
@@ -602,6 +697,8 @@ def supplement_missing_layout(path: Path, blocks: list[ParsedBlock], page_count:
     pdf = pdfium.PdfDocument(str(path))
     try:
         for number in range(1, page_count + 1):
+            if number in skip:
+                continue
             page = pdf[number - 1]
             text_page = page.get_textpage()
             try:

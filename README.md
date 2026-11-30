@@ -40,11 +40,11 @@ The generator talks to a chat-completions client. `GroqChatLLM` is the default. 
 
 **Citations are ids, not free-typed page numbers.** Every chunk is `c000`, `c001`, … before the prompt is built. The model may cite only those ids. `resolve_citations` drops anything else, and the UI says so. Each kept id expands to page, section path, and, for a table, the grid. Retrieved chunks are listed separately from the sentences the model chose to cite, so a missed bracket does not hide the evidence. Quotes on extracted fields are checked as substrings of the cited chunk.
 
-**Hard pages do not fail the upload.** The whole PDF is converted first. If that throws, or if it yields almost no text, the parser walks page by page and records which pages failed. Uploads stop at `DIW_MAX_PAGES` (default 30) and 30 MB, with an explicit note. Documents with very little text, or with half their pages failed, surface a reading note instead of a silent empty chat.
+**Page coverage is recorded individually.** Long PDFs use the text layer for straightforward single-column pages. Docling handles tables, scans, and complex layouts in bounded batches and retries difficult pages individually. The workspace reports readable, blank, failed, and unprocessed pages. The default limits are 120 pages and 100 MB.
 
 **Classification is a cue counter.** Invoice, contract, technical, procedure, report, form, correspondence, or other. It does not call the LLM. Two matching cues are required, otherwise the label stays `other`. **Run class workflow** uses that label to pick an extraction instruction and writes `workflow.json` next to the index. Ingest itself does not call the model.
 
-**Library citations cannot be bare chunk ids.** `c000` exists in every file. A library answer cites `s00` style aliases, and each citation carries the filename and document id. **Show on page** opens that file.
+**Library citations cannot be bare chunk ids.** `c000` exists in every file. A library answer cites `s00` style aliases, and each citation carries the filename and document id. The browser displays numbered references. Clicking a numbered source opens its PDF and highlights the relevant area when coordinates are available.
 
 ## Run
 
@@ -60,7 +60,9 @@ cp .env.example .env
 streamlit run app/streamlit_app.py
 ```
 
-The browser opens a two-column workbench: the PDF page on the left, chat and extraction on the right. **Index the sample agreement** loads the bundled contract. **Index the Helios library** loads the four company documents and the Docling technical report. The sidebar **Ask** switch is **This document** or **Library**. After an answer, **Show on page** highlights the cited region.
+The browser opens to **Document conversation**. Select one or more PDFs, ask a question, and click a numbered source to open the referenced page alongside the chat. Use **Documents** to add PDFs, search locally, review page coverage, and manage AI access. Extraction, workflows, and evaluation are under **Advanced tools**.
+
+With Composer, each PDF starts local only. Use **Enable AI analysis** in Documents after confirming you are authorized to share the public, synthetic, or otherwise non-confidential material. Approval is stored with the exact PDF hash. Questions and bounded excerpts go to Cursor. Revoking approval stops future submissions for that PDF. It does not remove earlier remote history. See [INTERVIEW_DEMO.md](INTERVIEW_DEMO.md) for the demo and observed limits.
 
 The same index is exposed locally, without a public URL:
 
@@ -68,7 +70,7 @@ The same index is exposed locally, without a public URL:
 PYTHONPATH=src uvicorn diw.api:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-`GET /health`, `GET /documents`, `POST /documents`, `POST /query` (omit `doc_id` to search the library), and `POST /documents/{id}/workflow`. `Dockerfile` is the container shape for that API. It is not published to a registry, and this repo does not deploy to AWS, Azure, or Google Cloud.
+`GET /health`, `GET /documents`, `POST /documents`, `POST /query` with `doc_id` or an explicit `doc_ids` list for Composer, and `POST /documents/{id}/workflow`. Composer approval uses `PUT /documents/{id}/cloud-approval` with `sha256`, `approved`, and `authorized_to_share` when opting in. `Dockerfile` is the container shape for that API. It is not published to a registry, and this repo does not deploy to AWS, Azure, or Google Cloud.
 
 The first PDF download is about 0.5 GB of Docling weights, plus the embedding model (~130 MB) and the reranker (~80 MB). They cache under your Hugging Face directory.
 
@@ -109,7 +111,7 @@ Ask these of `samples/services_agreement.pdf` after indexing.
 
 `scripts/eval_retrieval.py` checks the retrieval half of that table without Groq. It chunks the same strings the PDF was built from and requires each expected phrase, page, and chunk type in the top 6 hits. It does not grade the model's prose. A citation-quality pass is: ask the three questions in the app, confirm each card's page and grid, and confirm a nonsense question returns "The document does not state this."
 
-On the Helios library, ask from **Library** mode:
+Select the relevant PDFs in **Documents in this conversation**, then ask:
 
 | Question | Document the citation should name |
 | --- | --- |

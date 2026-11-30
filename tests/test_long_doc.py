@@ -161,3 +161,27 @@ def test_an_interrupted_digest_is_not_a_successful_summary():
         raise AssertionError("summarise returned a result after a failed batch")
     assert "not a successful full-document summary" in message
     assert "batch 2 of" in message
+
+
+def test_single_call_summary_labels_a_bounded_sample_and_keeps_the_final_page():
+    chunks = [_chunk(page, f"Inspection {page}. Readings nominal.") for page in range(1, 101)]
+
+    class Capture:
+        single_call = True
+
+        def __init__(self):
+            self.prompts = []
+
+        def complete(self, messages, **kwargs):
+            self.prompts.append(messages[-1]["content"])
+            return "Sampled overview. Inspection 100 had nominal readings [c100]."
+
+    provider = Capture()
+    result = GroundedGenerator(provider, context_chars=650).summarise(chunks, filename="log.pdf")
+    assert len(provider.prompts) == 1
+    source = provider.prompts[0].split("Sources:\n", 1)[1]
+    assert len(source) <= 650
+    assert "[c001]" in source and "[c100]" in source
+    assert result.chunks_used < result.chunks_total == 100
+    assert result.warnings[0].startswith("This overview uses selected passages")
+    assert result.citations[0].page_start == 100

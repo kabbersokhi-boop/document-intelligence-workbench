@@ -82,5 +82,5 @@ def render_page(pdf_path: Path, page_number: int, boxes: list[dict] | None = Non
         y0 = float(box["y0"]) * height
         x1 = float(box["x1"]) * width
         y1 = float(box["y1"]) * height
-        draw.rectangle([x0, y0, x1, y1], fill=(31, 75, 58, 56), outline=(31, 75, 58, 230), width=3)
+        draw.rectangle([x0, y0, x1, y1], fill=(245, 188, 61, 75), outline=(181, 120, 16, 156), width=2)
     return Image.alpha_composite(image, overlay).convert("RGB")

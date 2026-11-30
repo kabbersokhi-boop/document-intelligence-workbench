@@ -79,6 +79,8 @@ class DocumentRecord:
     pages_failed: list[int] = field(default_factory=list)
     pages_processed: int | None = None
     pages_ocr: list[int] | None = None
+    page_status: dict[int, str] = field(default_factory=dict)
+    page_methods: dict[int, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -102,6 +104,8 @@ class DocumentRecord:
             pages_failed=[int(p) for p in data.get("pages_failed") or []],
             pages_processed=data.get("pages_processed"),
             pages_ocr=data.get("pages_ocr"),
+            page_status={int(page): status for page, status in (data.get("page_status") or {}).items()},
+            page_methods={int(page): method for page, method in (data.get("page_methods") or {}).items()},
         )
 
 

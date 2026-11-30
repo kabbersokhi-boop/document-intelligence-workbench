@@ -18,14 +18,21 @@ from pydantic import BaseModel, Field
 
 from diw.generation import GenerationError
 from diw.parsing import DocumentParseError
-from diw.pipeline import Workbench
+from diw.pipeline import CloudAccessError, Workbench
 from diw.secrets import redact
 
 
 class QueryIn(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     doc_id: str | None = None
+    doc_ids: list[str] | None = None
     use_rerank: bool = False
+
+
+class CloudApprovalIn(BaseModel):
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    approved: bool
+    authorized_to_share: bool = False
 
 
 def create_app(workbench: Workbench | None = None) -> FastAPI:
@@ -49,6 +56,8 @@ def create_app(workbench: Workbench | None = None) -> FastAPI:
                     "classification": record.classification,
                     "page_count": record.page_count,
                     "chunks": len(record.chunks),
+                    "sha256": record.sha256,
+                    "ai_analysis_enabled": bench.cloud_eligible(record),
                 }
             )
         return rows
@@ -76,18 +85,35 @@ def create_app(workbench: Workbench | None = None) -> FastAPI:
             "chunks": len(record.chunks),
         }
 
+    @app.put("/documents/{doc_id}/cloud-approval")
+    def cloud_approval(doc_id: str, body: CloudApprovalIn) -> dict:
+        bench: Workbench = app.state.workbench
+        if body.approved and not body.authorized_to_share:
+            raise HTTPException(status_code=400, detail="Confirm the document is authorized for external AI analysis.")
+        try:
+            bench.set_cloud_approval(doc_id, body.sha256, approved=body.approved)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Unknown document.") from exc
+        except CloudAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return {"ai_analysis_enabled": body.approved}
+
     @app.post("/query")
     def query(body: QueryIn) -> dict:
         bench: Workbench = app.state.workbench
+        if body.doc_id and body.doc_ids is not None:
+            raise HTTPException(status_code=400, detail="Specify doc_id or doc_ids.")
         try:
             if body.doc_id:
                 result = bench.ask(body.doc_id, body.question, use_rerank=body.use_rerank)
             else:
-                result = bench.ask_library(body.question, use_rerank=body.use_rerank)
+                result = bench.ask_library(body.question, use_rerank=body.use_rerank, doc_ids=body.doc_ids)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Unknown document.") from exc
+        except CloudAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except GenerationError as exc:
-            secrets = [bench.settings.groq_api_key, bench.settings.xai_api_key]
+            secrets = [bench.settings.groq_api_key, bench.settings.xai_api_key, bench.settings.cursor_api_key]
             raise HTTPException(status_code=502, detail=redact(str(exc), secrets)) from exc
         return {
             "text": result.text,
@@ -116,8 +142,10 @@ def create_app(workbench: Workbench | None = None) -> FastAPI:
             return bench.run_workflow(doc_id, use_rerank=False)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Unknown document.") from exc
+        except CloudAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except GenerationError as exc:
-            secrets = [bench.settings.groq_api_key, bench.settings.xai_api_key]
+            secrets = [bench.settings.groq_api_key, bench.settings.xai_api_key, bench.settings.cursor_api_key]
             raise HTTPException(status_code=502, detail=redact(str(exc), secrets)) from exc
 
     return app

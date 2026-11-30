@@ -7,7 +7,10 @@ API key still lets you index a document and inspect chunks.
 from __future__ import annotations
 
 import hashlib
-import shutil
+import hmac
+import json
+from contextlib import contextmanager, nullcontext
+from secrets import token_bytes
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +20,7 @@ import numpy as np
 
 from diw.chunking import chunk_blocks
 from diw.classify import classify_blocks
-from diw.config import PROJECT_ROOT, Settings, load_settings
+from diw.config import Settings, load_settings
 from diw.generation import GenerationError, GroundedGenerator, build_llm
 from diw.parsing import DoclingParser, DocumentParseError, ParseResult
 from diw.preview import PDFIUM_LOCK
@@ -27,6 +30,10 @@ from diw.textutil import tokenize
 from diw.types import Chunk, DocumentRecord, ParsedBlock
 from diw.followup import expand_followup
 from diw.workflows import decide_fields, instruction_for
+
+
+class CloudAccessError(GenerationError):
+    """An analysis was blocked locally by the document selection or authorization."""
 
 
 class Workbench:
@@ -51,18 +58,7 @@ class Workbench:
         else:
             self.reranker = None
         self._llm = llm
-        self._synthetic_hashes: set[str] = set()
-        if self.settings.llm_provider == "cursor_composer":
-            samples = PROJECT_ROOT / "samples"
-            fixtures = [
-                samples / "services_agreement.pdf",
-                samples / "scanned_notice.pdf",
-                *samples.glob("corpus/helios_*.pdf"),
-                *samples.glob("regression/*.pdf"),
-            ]
-            self._synthetic_hashes = {
-                hashlib.sha256(path.read_bytes()).hexdigest() for path in fixtures if path.is_file()
-            }
+        self._history_key = token_bytes(32)
         self.indexes: dict[str, DocumentIndex] = {}
         for index in self.workspace.load_all():
             self.indexes[index.record.doc_id] = index
@@ -82,23 +78,29 @@ class Workbench:
             status("This file is already indexed.")
             if existing.doc_id not in self.indexes:
                 self.indexes[existing.doc_id] = self.workspace.load(existing.doc_id)
+            if not self._matches_local_pdf(existing):
+                self.source_pdf(existing.doc_id).write_bytes(data)
             return existing
 
         parser = self.parser
         if ocr is not None and ocr != getattr(self.parser, "ocr", ocr):
             parser = DoclingParser(ocr=ocr, max_pages=self.settings.max_pages)
-        with PDFIUM_LOCK:
-            parsed = parser.parse(path, on_status=status)
         doc_id = uuid4().hex[:12]
-        target = self.settings.upload_dir / f"{doc_id}.pdf"
-        shutil.copyfile(path, target)
-        return self._index_parsed(
-            parsed,
-            doc_id=doc_id,
-            filename=Path(filename).name,
-            digest=digest,
-            on_status=status,
-        )
+        target = self.source_pdf(doc_id)
+        try:
+            target.write_bytes(data)
+            with PDFIUM_LOCK:
+                parsed = parser.parse(target, on_status=status)
+            return self._index_parsed(
+                parsed,
+                doc_id=doc_id,
+                filename=Path(filename).name,
+                digest=digest,
+                on_status=status,
+            )
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
 
     def index_parsed(
         self,
@@ -129,10 +131,10 @@ class Workbench:
 
     def _index_parsed(self, parsed: ParseResult, *, doc_id: str, filename: str, digest: str, on_status) -> DocumentRecord:
         status = on_status or (lambda _message: None)
-        status("Classifying and chunking")
+        status("Organizing document content")
         label, reason = classify_blocks(parsed.blocks)
         chunks = chunk_blocks(parsed.blocks, page_boundaries=True)
-        status(f"Embedding {len(chunks)} chunk{'s' if len(chunks) != 1 else ''}")
+        status("Preparing document search")
         embeddings = _embed_batched(self.embedder, [chunk.embed_text for chunk in chunks], status)
         record = DocumentRecord(
             doc_id=doc_id,
@@ -148,10 +150,12 @@ class Workbench:
             pages_failed=list(parsed.pages_failed),
             pages_processed=parsed.pages_processed if parsed.pages_processed else None,
             pages_ocr=list(parsed.pages_ocr) if parsed.pages_processed else None,
+            page_status=parsed.page_status,
+            page_methods=parsed.page_methods,
         )
         self.workspace.save(record, embeddings)
         self.indexes[doc_id] = self.workspace.load(doc_id)
-        status("Index ready")
+        status("Document ready")
         return record
 
     def list_documents(self) -> list[DocumentRecord]:
@@ -166,11 +170,10 @@ class Workbench:
         return self.settings.upload_dir / f"{doc_id}.pdf"
 
     def delete(self, doc_id: str) -> None:
-        self.workspace.delete(doc_id)
-        self.indexes.pop(doc_id, None)
-        upload = self.settings.upload_dir / f"{doc_id}.pdf"
-        if upload.exists():
-            upload.unlink()
+        with self.workspace.cloud_access_lock() if self._composer else nullcontext():
+            self.workspace.delete(doc_id)
+            self.indexes.pop(doc_id, None)
+            self.source_pdf(doc_id).unlink(missing_ok=True)
 
     def search(self, doc_id: str, query: str, *, use_rerank: bool = True):
         reranker = self.reranker if use_rerank else None
@@ -181,8 +184,8 @@ class Workbench:
         candidates = min(80, max(24, count // 3))
         return index.search(query, self.embedder, reranker, k=k, candidates=candidates)
 
-    def search_library(self, query: str, *, use_rerank: bool = True, k: int = 6, synthetic_only: bool = False):
-        """Search every indexed document, then rank the pool on shared signals.
+    def search_library(self, query: str, *, use_rerank: bool = True, k: int = 6, doc_ids: list[str] | None = None):
+        """Search the selected indexes, then rank the pool on shared signals.
 
         Each document is retrieved on its own, because BM25 scores do not compare
         across indexes. The pooled chunks are then ordered by embedding cosine,
@@ -193,9 +196,8 @@ class Workbench:
         query_vec = np.asarray(self.embedder.embed_query(query), dtype=np.float32)
         query_tokens = tokenize(query)
         chosen: dict[tuple[str, str], tuple] = {}
-        for index in self.indexes.values():
-            if synthetic_only and not self.cloud_eligible(index.record):
-                continue
+        indexes = self.indexes.values() if doc_ids is None else [self.get(doc_id) for doc_id in doc_ids]
+        for index in indexes:
             hits = wide.search(
                 query,
                 index.record.chunks,
@@ -240,70 +242,66 @@ class Workbench:
             hit.cite_id = f"s{offset:02d}"
         return top
 
-    def ask(self, doc_id: str, question: str, history: list[dict] | None = None, *, use_rerank: bool = True):
-        index = self.get(doc_id)
-        self._require_cloud_eligible(index.record)
-        retrieval_question = expand_followup(question, history)
-        hits = self.search(doc_id, retrieval_question, use_rerank=use_rerank)
-        result = self.generator().answer(
-            question,
-            hits,
-            filename=index.record.filename,
-            history=history,
-        )
-        if retrieval_question != question:
-            result.warnings.append(
-                "Retrieval expanded this follow-up with the previous question. The answer still uses the current wording."
-            )
-        reason = getattr(self.reranker, "disabled_reason", "") if use_rerank else ""
-        if reason:
-            result.warnings.append(f"Reranking was skipped ({reason}). Results are still fused BM25 and dense ranks.")
-        self._attach_receipt(result, index.record.filename, question, doc_id)
-        return result
+    def ask(self, doc_id: str, question: str, history: list[dict] | None = None, *,
+            use_rerank: bool = True, history_token: str = ""):
+        return self._answer([doc_id], question, history, use_rerank, history_token, library=False)
 
-    def ask_library(self, question: str, history: list[dict] | None = None, *, use_rerank: bool = True):
-        retrieval_question = expand_followup(question, history)
-        restricted = self.settings.llm_provider == "cursor_composer"
-        if restricted and not any(self.cloud_eligible(record) for record in self.list_documents()):
-            raise GenerationError("Index a bundled synthetic PDF to run a Composer analysis.")
-        hits = self.search_library(retrieval_question, use_rerank=use_rerank, synthetic_only=restricted)
-        names = sorted({hit.filename for hit in hits if hit.filename})
-        result = self.generator().answer(
-            question,
-            hits,
-            filename=", ".join(names) or "indexed documents",
-            history=history,
-            library=True,
-        )
-        if retrieval_question != question:
-            result.warnings.append(
-                "Retrieval expanded this follow-up with the previous question. The answer still uses the current wording."
-            )
-        reason = getattr(self.reranker, "disabled_reason", "") if use_rerank else ""
-        if reason:
-            result.warnings.append(f"Reranking was skipped ({reason}). Results are still fused BM25 and dense ranks.")
-        self._attach_receipt(result, "Synthetic library" if restricted else "Library", question)
-        return result
+    def ask_library(self, question: str, history: list[dict] | None = None, *,
+                    use_rerank: bool = True, doc_ids: list[str] | None = None, history_token: str = ""):
+        if doc_ids is None and self._composer:
+            raise CloudAccessError("Select the documents you want to include.")
+        return self._answer(doc_ids if doc_ids is not None else list(self.indexes), question,
+                            history, use_rerank, history_token, library=True)
+
+    def _answer(self, doc_ids, question, history, use_rerank, history_token, *, library):
+        doc_ids = sorted(set(doc_ids))
+        if not doc_ids:
+            raise CloudAccessError("Select at least one document.")
+        with self._cloud_access(doc_ids) as records:
+            prior_questions = []
+            if self._composer and history:
+                if len(history) > 3 or any(turn.get("role") != "user" or not isinstance(turn.get("content"), str) for turn in history):
+                    raise CloudAccessError("Start a new conversation to use this document selection.")
+                prior_questions = [turn["content"] for turn in history]
+                if not hmac.compare_digest(history_token, self._sign_history(records, prior_questions)):
+                    raise CloudAccessError("Start a new conversation to use this document selection.")
+            retrieval_question = expand_followup(question, history)
+            if retrieval_question != question and len(prior_questions) > 1:
+                retrieval_question = " ".join([question, *reversed([item[:400] for item in prior_questions])])
+            if library:
+                hits = self.search_library(retrieval_question, use_rerank=use_rerank, doc_ids=doc_ids)
+            else:
+                hits = self.search(doc_ids[0], retrieval_question, use_rerank=use_rerank)
+            names = ", ".join(record.filename for record in records)
+            result = self.generator().answer(question, hits, filename=names, history=history, library=library)
+            if retrieval_question != question:
+                result.warnings.append(
+                    "Retrieval expanded this follow-up with the previous question. The answer still uses the current wording."
+                )
+            reason = getattr(self.reranker, "disabled_reason", "") if use_rerank else ""
+            if reason:
+                result.warnings.append(f"Reranking was skipped ({reason}). Results are still fused BM25 and dense ranks.")
+            self._attach_receipt(result, names, question, "" if library else doc_ids[0])
+            if self._composer:
+                result.history_token = self._sign_history(records, (prior_questions + [question])[-3:])
+            return result
+
+    def _sign_history(self, records: list[DocumentRecord], questions: list[str]) -> str:
+        scope = [(record.doc_id, record.sha256) for record in records]
+        return hmac.digest(self._history_key, json.dumps([scope, questions]).encode(), "sha256").hex()
 
     def summarise(self, doc_id: str, focus: str = ""):
-        index = self.get(doc_id)
-        self._require_cloud_eligible(index.record)
-        result = self.generator().summarise(index.record.chunks, filename=index.record.filename, focus=focus)
-        self._attach_receipt(result, index.record.filename, focus or "Document summary", doc_id)
-        return result
+        with self._cloud_access([doc_id]) as (record,):
+            result = self.generator().summarise(record.chunks, filename=record.filename, focus=focus)
+            self._attach_receipt(result, record.filename, focus or "Document summary", doc_id)
+            return result
 
     def extract(self, doc_id: str, instruction: str, *, use_rerank: bool = True):
-        index = self.get(doc_id)
-        self._require_cloud_eligible(index.record)
-        hits = self.search(doc_id, instruction or index.record.filename, use_rerank=use_rerank)
-        result = self.generator().extract(
-            index.record.chunks,
-            instruction,
-            filename=index.record.filename,
-            hits=hits,
-        )
-        self._attach_receipt(result, index.record.filename, instruction, doc_id)
-        return result
+        with self._cloud_access([doc_id]) as (record,):
+            hits = self.search(doc_id, instruction or record.filename, use_rerank=use_rerank)
+            result = self.generator().extract(record.chunks, instruction, filename=record.filename, hits=hits)
+            self._attach_receipt(result, record.filename, instruction, doc_id)
+            return result
 
     def run_workflow(self, doc_id: str, *, use_rerank: bool = True) -> dict:
         """Extract with the instruction for this document's class and save workflow.json."""
@@ -332,12 +330,43 @@ class Workbench:
         self.workspace.write_payload(record.doc_id, "workflow.json", payload)
         return payload
 
-    def cloud_eligible(self, record: DocumentRecord) -> bool:
-        return record.sha256 in self._synthetic_hashes
+    @property
+    def _composer(self) -> bool:
+        return self.settings.llm_provider == "cursor_composer"
 
-    def _require_cloud_eligible(self, record: DocumentRecord) -> None:
-        if self.settings.llm_provider == "cursor_composer" and not self.cloud_eligible(record):
-            raise GenerationError("Composer analysis accepts only bundled synthetic PDFs. This document is available for local inspection.")
+    def cloud_eligible(self, record: DocumentRecord) -> bool:
+        return self.workspace.cloud_approved(record)
+
+    def set_cloud_approval(self, doc_id: str, sha256: str, *, approved: bool) -> None:
+        with self.workspace.cloud_access_lock():
+            record = self.get(doc_id).record
+            if record.sha256 != sha256:
+                raise CloudAccessError("The document changed. Review it again before changing its approval.")
+            if approved and not self._matches_local_pdf(record):
+                raise CloudAccessError("The local PDF could not be verified. Upload it again before enabling AI analysis.")
+            self.workspace.set_cloud_approval(record, approved)
+
+    def _matches_local_pdf(self, record: DocumentRecord) -> bool:
+        digest = hashlib.sha256()
+        try:
+            with self.source_pdf(record.doc_id).open("rb") as pdf:
+                for block in iter(lambda: pdf.read(1024 * 1024), b""):
+                    digest.update(block)
+        except OSError:
+            return False
+        return digest.hexdigest() == record.sha256
+
+    @contextmanager
+    def _cloud_access(self, doc_ids: list[str]):
+        # Keep approvals valid through submission, including across local API and UI processes.
+        with self.workspace.cloud_access_lock() if self._composer else nullcontext():
+            records = [self.get(doc_id).record for doc_id in doc_ids]
+            if self._composer:
+                if any(not self.cloud_eligible(record) for record in records):
+                    raise CloudAccessError("Enable AI analysis for every selected document before continuing.")
+                if any(not self._matches_local_pdf(record) for record in records):
+                    raise CloudAccessError("A selected PDF could not be verified. Upload it again before continuing.")
+            yield records
 
     def _attach_receipt(self, result, document: str, question: str, doc_id: str = "") -> None:
         if not hasattr(self._llm, "record_sources"):
@@ -371,7 +400,7 @@ def _embed_batched(embedder, texts: list[str], status) -> np.ndarray:
     for start in range(0, len(texts), batch):
         stop = min(start + batch, len(texts))
         if len(texts) > batch:
-            status(f"Embedding chunks {start + 1}–{stop} of {len(texts)}")
+            status(f"Preparing search · {stop} of {len(texts)} sections")
         parts.append(np.asarray(embedder.embed_documents(texts[start:stop]), dtype=np.float32))
     return parts[0] if len(parts) == 1 else np.vstack(parts)
 
