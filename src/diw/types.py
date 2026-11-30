@@ -77,6 +77,8 @@ class DocumentRecord:
     chunks: list[Chunk]
     embed_model: str
     pages_failed: list[int] = field(default_factory=list)
+    pages_processed: int | None = None
+    pages_ocr: list[int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -98,6 +100,8 @@ class DocumentRecord:
             chunks=chunks,
             embed_model=data.get("embed_model", ""),
             pages_failed=[int(p) for p in data.get("pages_failed") or []],
+            pages_processed=data.get("pages_processed"),
+            pages_ocr=data.get("pages_ocr"),
         )
 
 

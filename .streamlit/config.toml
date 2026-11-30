@@ -1,12 +1,14 @@
 [theme]
 base = "light"
-primaryColor = "#1F4B3A"
-backgroundColor = "#F7F6F3"
-secondaryBackgroundColor = "#EEF2EF"
-textColor = "#1C1C1C"
+primaryColor = "#087981"
+backgroundColor = "#F3F7FC"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#132B46"
 font = "sans serif"
 
 [server]
+address = "127.0.0.1"
+maxUploadSize = 100
 fileWatcherType = "auto"
 
 [browser]

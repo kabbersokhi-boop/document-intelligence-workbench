@@ -309,9 +309,9 @@ class _CursorTransport(httpx.BaseTransport):
         if path == "/v1/agents/agent-1":
             if self.agent_status != 200:
                 return httpx.Response(self.agent_status, json={"error": "no"})
-            return httpx.Response(200, json={"repos": self.repos, "environmentId": "env-1"})
+            return httpx.Response(200, json={"id": "agent-1", "repos": self.repos, "env": {"id": "env-1"}, "status": "IDLE"})
         if path == "/v1/environments/env-1":
-            return httpx.Response(200, json={"id": "env-1"})
+            return httpx.Response(200, json={"id": "env-1", "owner": "personal", "repos": [], "versionId": "2026-11-30"})
         if path == "/v1/agents/agent-1/runs" and request.method == "POST":
             return httpx.Response(200, json={"id": "run-1"})
         if path == "/v1/agents/agent-1/runs/run-1":

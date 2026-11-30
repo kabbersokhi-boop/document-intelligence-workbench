@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 _SECRET = re.compile(
-    r"(gsk_[A-Za-z0-9]+|xai-[A-Za-z0-9_\-]+|sk-[A-Za-z0-9]{10,}|Bearer\s+\S+)",
+    r"(grok_[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9]+|xai-[A-Za-z0-9_\-]+|sk-[A-Za-z0-9]{10,}|Bearer\s+\S+)",
     re.IGNORECASE,
 )
 

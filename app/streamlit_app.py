@@ -8,8 +8,10 @@ Run from the repository root:
 from __future__ import annotations
 
 import hmac
+import json
 import sys
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,18 +21,39 @@ import pandas as pd
 import streamlit as st
 
 from diw.config import load_settings
-from diw.generation import GenerationError
+from diw.generation import GenerationError, tables_from_chunks
 from diw.parsing import DocumentParseError
-from diw.pipeline import Workbench, section_outline
+from diw.pipeline import Workbench
 from diw.preview import render_page
+from diw.workflows import instruction_for
 
-st.set_page_config(page_title="Document Intelligence Workbench", page_icon="▣", layout="wide")
+st.set_page_config(page_title="Document Intelligence Workbench", page_icon="▣", layout="wide", initial_sidebar_state="expanded")
 st.markdown(
     """
     <style>
-      .block-container {padding-top: 1.1rem; max-width: 1280px;}
-      h1 {letter-spacing: -0.04em; font-weight: 650;}
-      div[data-testid="stCaptionContainer"] {color: #3d4a43;}
+      .block-container {padding-top: 3.2rem; padding-bottom: 3rem; max-width: 1500px;}
+      [data-testid="stSidebar"] {background: #10263f; color: #e6f0fa;}
+      [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
+      [data-testid="stSidebar"] [data-testid="stCaptionContainer"],
+      [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p,
+      [data-testid="stSidebar"] button {color: #e6f0fa;}
+      [data-testid="stSidebar"] [role="radiogroup"] {gap: .35rem; align-items: stretch;}
+      [data-testid="stSidebar"] [role="radiogroup"] label {padding: .55rem .65rem; border-radius: .55rem; width: 100%;}
+      [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {background: #23536b;}
+      .brand {font-size: 1rem; letter-spacing: -.015em; font-weight: 700; margin: .8rem 0 1.2rem;}
+      .brand span {color: #67d5d4; margin-right: .35rem;}
+      .brand small {display: block; color: #9fb9cc; font-size: .68rem; letter-spacing: .16em; margin: .45rem 0;}
+      h1, h2, h3 {letter-spacing: -.035em;}
+      h1 {font-weight: 750; padding-bottom: .2rem;}
+      [data-testid="stCaptionContainer"] {color: #52677d;}
+      [data-testid="stVerticalBlockBorderWrapper"], [data-testid="stLayoutWrapper"] > [data-testid="stVerticalBlockBorderWrapper"] {background: #fff; border-color: #d9e5ef;}
+      [data-testid="stMetric"] {background: #fff; min-height: 108px;}
+      [data-testid="stMetricValue"] {font-weight: 650; letter-spacing: -.04em;}
+      [data-testid="stImage"] img {border: 1px solid #dce6ef; border-radius: 5px;}
+      @media(max-width: 850px) {
+        [data-testid="stHorizontalBlock"] {flex-wrap: wrap;}
+        [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {min-width: min(100%, 320px);}
+      }
     </style>
     """,
     unsafe_allow_html=True,
@@ -63,118 +86,254 @@ def _gate(password: str) -> bool:
     return False
 
 
+PAGES = ("Overview", "Library", "Document Analyst", "Extraction", "Workflows", "Evaluation")
+DESCRIPTIONS = {
+    "Overview": "Track your indexed collection and revisit completed analyses.",
+    "Library": "Index PDFs and inspect classification, OCR coverage, and parser evidence.",
+    "Document Analyst": "Ask across one PDF or the library and open the pages behind each answer.",
+    "Extraction": "Review structured fields, supporting quotes, summaries, and parser tables.",
+    "Workflows": "Run a document-specific checklist and review the evidence behind its decision.",
+    "Evaluation": "Compare retrieval methods using the recorded Helios benchmark.",
+}
+
+
 def main() -> None:
     settings = load_settings()
     if not _gate(settings.app_password):
         return
     workbench = get_workbench()
-    st.title("Document Intelligence Workbench")
-    st.caption(
-        "Parse a PDF with Docling, keep tables as grids, retrieve with BM25 plus embeddings, "
-        "and answer from those chunks with citations you can check."
-    )
-
+    records = sorted(workbench.list_documents(), key=lambda item: item.created_at, reverse=True)
+    runs = _saved_runs(settings)
+    composer = settings.llm_provider == "cursor_composer"
     with st.sidebar:
-        st.header("Documents")
-        scope = st.radio("Ask", ["This document", "Library"], horizontal=True)
-        ocr = st.toggle("OCR scanned pages", value=workbench.settings.ocr)
-        use_rerank = st.toggle("Rerank the retrieved chunks", value=workbench.settings.rerank)
-        upload = st.file_uploader("PDF", type=["pdf"], label_visibility="collapsed")
-        if upload is not None and st.button("Index document", type="primary", use_container_width=True):
-            _index_upload(workbench, upload, ocr)
-        if st.button("Index the Helios library", use_container_width=True):
-            _index_corpus(workbench)
-            st.rerun()
-        records = sorted(workbench.list_documents(), key=lambda item: item.created_at, reverse=True)
-        if not records:
-            st.info("Index a PDF to start. A sample agreement is in samples/.")
-            selected = None
+        st.markdown('<div class="brand"><span>▣</span> Document Intelligence<small>WORKBENCH</small></div>', unsafe_allow_html=True)
+        page = st.radio("Workspace", PAGES, key="workspace", label_visibility="collapsed")
+        st.divider()
+        st.caption("ANALYSIS PROVIDER")
+        st.markdown(f"**{'Composer 2.5' if composer else settings.llm_provider}**")
+        if composer:
+            ready = all((settings.cursor_api_key, settings.cursor_agent_id, settings.cursor_environment_id,
+                         settings.cursor_mcp_reviewed, settings.cursor_inheritance_reviewed))
+            st.caption("Preflight runs before submission" if ready else "Awaiting environment review")
+            st.caption("Use synthetic samples and questions only")
+        if page in {"Document Analyst", "Extraction", "Workflows"}:
+            use_rerank = st.toggle("Rerank evidence", value=settings.rerank)
         else:
-            labels = {record.doc_id: f"{record.filename}  ·  {record.classification}" for record in records}
-            default = st.session_state.get("doc_id")
-            ids = [record.doc_id for record in records]
-            index = ids.index(default) if default in ids else 0
-            selected = st.selectbox("Active document", ids, index=index, format_func=lambda doc_id: labels[doc_id])
-            st.session_state["doc_id"] = selected
-            record = workbench.get(selected).record
-            st.markdown(f"**Type**  \n{record.classification}")
-            st.caption(record.classification_reason)
-            st.caption(f"{record.page_count} pages · {len(record.chunks)} chunks · {record.embed_model}")
-            if st.button("Remove from library", use_container_width=True):
-                workbench.delete(selected)
-                st.session_state.pop("doc_id", None)
-                st.rerun()
+            use_rerank = settings.rerank
+    st.title(page)
+    st.caption(DESCRIPTIONS[page])
+    if page == "Overview":
+        _overview(records, runs, settings)
+    elif page == "Library":
+        _library(workbench, records)
+    elif page == "Evaluation":
+        _evaluation()
+    elif not records:
+        with st.container(border=True):
+            st.subheader("Your library is empty")
+            st.write("Upload a PDF or index the supplied synthetic fixtures from Library.")
+            st.button("Open Library", on_click=_navigate, args=("Library",), type="primary")
+    else:
+        _document_workspace(page, workbench, records, use_rerank, composer)
 
-    page_col, work_col = st.columns([1.05, 1], gap="large")
-    if selected is None:
-        with page_col:
-            st.subheader("Document")
-            sample = ROOT / "samples" / "services_agreement.pdf"
-            _show_page(sample, 1, [], caption="Sample agreement, not indexed yet")
-        with work_col:
-            st.subheader("Ask or extract")
-            st.markdown(
-                "This is the workbench. The page on the left is the document. "
-                "Answers on the right cite a chunk, and **Show on page** paints that region."
-            )
-            st.markdown(
-                "1. **Chat** for a grounded answer with page and section citations.\n"
-                "2. **Extract / Summarise** for a summary or JSON fields. Tables stay the parser grid.\n"
-                "3. **Chunks** to inspect exactly what retrieval can see."
-            )
-            if st.button("Index the sample agreement", type="primary"):
+
+def _navigate(page: str) -> None:
+    st.session_state["workspace"] = page
+
+
+def _saved_runs(settings) -> list[dict]:
+    path = settings.data_dir / "cursor_composer_ledger.json"
+    if not path.is_file():
+        return []
+    try:
+        runs = json.loads(path.read_text(encoding="utf-8"))
+        return [row for row in runs if isinstance(row, dict) and row.get("agent_id") == settings.cursor_agent_id]
+    except (OSError, ValueError, TypeError):
+        st.warning("The Composer run ledger could not be read.")
+        return []
+
+
+def _overview(records, runs, settings) -> None:
+    finished = [row for row in runs if row.get("status") == "finished"]
+    metrics = st.columns(4)
+    indexed_pages = sum(len(_indexed_pages(record)) for record in records)
+    total_pages = sum(record.page_count for record in records)
+    for column, (name, value) in zip(metrics, [
+        ("Indexed PDFs", len(records)),
+        ("Pages represented", f"{indexed_pages} / {total_pages}"),
+        ("Searchable chunks", sum(len(record.chunks) for record in records)),
+        ("Completed Composer runs", len(finished)),
+    ], strict=True):
+        column.metric(name, value, border=True)
+
+    library, activity = st.columns([1, 1.12], gap="large")
+    with library:
+        st.subheader("Collection coverage")
+        st.caption("Page coverage counts pages represented in the searchable index.")
+        if not records:
+            st.info("Index a PDF to populate the collection.")
+        for record in records[:5]:
+            with st.container(border=True):
+                st.markdown(f"**{record.filename}**")
+                coverage = len(_indexed_pages(record))
+                st.progress(coverage / max(1, record.page_count), text=f"{coverage} of {record.page_count} pages represented")
+                st.caption(f"{record.classification.replace('_', ' ').title()} · {_ocr_label(record)}")
+        st.button("Open Library", on_click=_navigate, args=("Library",))
+    with activity:
+        st.subheader("Recent Composer analyses")
+        if settings.llm_provider == "cursor_composer":
+            st.caption(f"{len(runs)} of {settings.cursor_max_runs} submission slots recorded")
+        if any(row.get("status") in {"pending", "submitted"} for row in runs):
+            st.warning("A run is awaiting reconciliation. Check the original request or the Cursor run history.")
+        if not finished:
+            st.info("Completed Cloud Agent analyses will appear here with their saved evidence.")
+        for run in reversed(finished[-8:]):
+            if "display_answer" not in run:
+                continue
+            with st.expander(run.get("question") or run["run_id"]):
+                st.caption(f"Saved analysis · {run.get('document', '')}")
+                st.write(run["display_answer"])
+                _inference_caption(run)
+                if run.get("fields"):
+                    st.dataframe(pd.DataFrame(run["fields"]), hide_index=True)
+                for warning in run.get("warnings", []):
+                    st.warning(warning)
+                for source in run.get("citations", []):
+                    st.caption(f"{source.get('filename')} · page {source['page_start']} · {source['cite_id']}")
+                    st.write(source["excerpt"])
+
+
+def _indexed_pages(record) -> set[int]:
+    return {page for chunk in record.chunks for page in range(chunk.page_start, chunk.page_end + 1)}
+
+
+def _ocr_label(record) -> str:
+    if record.pages_ocr is None:
+        return next((warning.rstrip(".") for warning in record.warnings if warning.startswith(("OCR-required pages:", "OCR is off"))), "OCR coverage unrecorded")
+    if any(warning.startswith("OCR is off") for warning in record.warnings):
+        return "OCR disabled for image-backed pages"
+    count = len(record.pages_ocr)
+    return f"OCR requested on {count} page{'s' if count != 1 else ''}" if count else "No OCR required"
+
+
+def _library(workbench, records) -> None:
+    upload_col, library_col = st.columns([0.78, 1.4], gap="large")
+    with upload_col:
+        with st.container(border=True):
+            st.subheader("Index a PDF")
+            ocr = st.toggle("OCR scanned pages", value=workbench.settings.ocr)
+            upload = st.file_uploader(f"PDF · up to {workbench.settings.max_upload_mb} MB", type="pdf")
+            if st.button("Index document", type="primary", disabled=upload is None, width="stretch"):
+                if _index_upload(workbench, upload, ocr):
+                    st.rerun()
+        with st.container(border=True):
+            st.subheader("Helios sample library")
+            st.caption("Synthetic technical specification, operational records, and a scanned invoice.")
+            if st.button("Index the Helios library", width="stretch"):
+                try:
+                    _index_corpus(workbench)
+                    st.rerun()
+                except (DocumentParseError, OSError) as exc:
+                    st.error(str(exc))
+            if st.button("Index sample agreement", width="stretch"):
+                sample = ROOT / "samples" / "services_agreement.pdf"
                 _index_path(workbench, sample, sample.name, ocr=False)
                 st.rerun()
-            if st.button("Index the Helios library"):
-                _index_corpus(workbench)
-                st.rerun()
-            st.caption("Or upload any PDF from the sidebar. Indexing stays on this machine.")
-        return
+    with library_col:
+        query = st.text_input("Search library", placeholder="Filename or document class")
+        matching = [record for record in records if query.casefold() in f"{record.filename} {record.classification}".casefold()]
+        st.caption(f"{len(matching)} of {len(records)} documents")
+        if not matching:
+            st.info("No documents match this search." if records else "Your indexed documents will appear here.")
+        for record in matching:
+            with st.container(border=True):
+                st.markdown(f"#### {record.filename}")
+                st.caption(f"{record.classification.replace('_', ' ').title()} · {record.page_count} PDF pages · {len(record.chunks)} chunks")
+                st.write(record.classification_reason)
+                processed = f"{record.pages_processed} of {record.page_count} pages processed · " if record.pages_processed is not None else ""
+                st.caption(processed + _ocr_label(record))
+                if workbench.cloud_eligible(record):
+                    st.caption("Synthetic sample eligible for Composer")
+                st.button("Open in Document Analyst", key=f"open:{record.doc_id}",
+                          on_click=_open_document, args=(record.doc_id,))
+                with st.expander("Indexed evidence and processing notes"):
+                    for warning in record.warnings:
+                        st.warning(warning)
+                    _chunks(record)
+                    if st.checkbox("Remove this index and its local PDF", key=f"confirm:{record.doc_id}"):
+                        if st.button("Remove document", key=f"remove:{record.doc_id}"):
+                            workbench.delete(record.doc_id)
+                            st.rerun()
 
-    if scope == "This document":
-        st.session_state["viewer_id"] = selected
-    viewer_id = st.session_state.get("viewer_id") or selected
-    if viewer_id not in {item.doc_id for item in records}:
-        viewer_id = selected
-    record = workbench.get(viewer_id).record
-    focus_id = st.session_state.get(f"focus:{record.doc_id}")
-    focus = next((chunk for chunk in record.chunks if chunk.chunk_id == focus_id), None)
-    page_key = f"page:{record.doc_id}"
-    if page_key not in st.session_state:
-        st.session_state[page_key] = focus.page_start if focus else 1
-    with page_col:
-        st.subheader(record.filename)
-        st.caption(f"{record.classification} · {record.classification_reason}")
-        pages = list(range(1, max(record.page_count, 1) + 1))
-        current = int(st.session_state.get(page_key) or 1)
-        if current not in pages:
-            current = pages[0]
-        chosen = st.selectbox("Page", pages, index=pages.index(current))
-        st.session_state[page_key] = chosen
-        boxes = list(focus.boxes or []) if focus and focus.page_start == chosen else []
-        note = f"Highlighting {focus.chunk_id} · {focus.section_label}" if boxes else "Select Show on page under a citation"
-        _show_page(workbench.source_pdf(record.doc_id), chosen, boxes, caption=note)
-        if record.warnings:
-            with st.expander("Reading notes"):
-                for warning in record.warnings:
-                    st.warning(warning)
-    with work_col:
-        outline = section_outline(record.chunks)
-        if outline:
-            st.caption(" · ".join(outline[:8]))
-        chat_tab, extract_tab, chunks_tab = st.tabs(["Chat", "Extract / Summarise", "Chunks"])
-        with chat_tab:
-            if scope == "Library":
-                st.caption("Library search fuses every indexed document. Show on page opens the file that was cited.")
-                _chat_library(workbench, use_rerank)
-            else:
-                _chat(workbench, workbench.get(selected).record, use_rerank)
-        with extract_tab:
-            active = workbench.get(selected).record
-            st.caption(f"Extraction runs on {active.filename}, the document selected in the sidebar.")
+
+def _open_document(doc_id: str) -> None:
+    st.session_state["doc_id"] = doc_id
+    st.session_state["active_document"] = doc_id
+    _navigate("Document Analyst")
+
+
+def _document_workspace(page, workbench, records, use_rerank, composer) -> None:
+    controls, options = st.columns([1.1, 1], gap="large")
+    with controls:
+        by_id = {record.doc_id: record for record in records}
+        if st.session_state.get("active_document") not in by_id:
+            preferred = st.session_state.get("doc_id")
+            st.session_state["active_document"] = preferred if preferred in by_id else records[0].doc_id
+        selected = st.selectbox("Active document", list(by_id), key="active_document", format_func=lambda doc: by_id[doc].filename)
+    with options:
+        scope = st.radio("Evidence scope", ["Active document", "Library"], horizontal=True) if page == "Document Analyst" else "Active document"
+    st.session_state["doc_id"] = selected
+    active = by_id[selected]
+    if scope == "Library" and composer:
+        st.caption("Library analysis sends evidence from eligible synthetic samples only.")
+    viewer = by_id.get(st.session_state.get("viewer_id"), active) if scope == "Library" else active
+    source, analysis = st.columns([1.02, 1], gap="large")
+    with source:
+        _viewer(workbench, viewer)
+    with analysis:
+        if page == "Document Analyst":
+            st.subheader("Conversation")
+            _conversation(workbench, active, use_rerank, scope == "Library")
+        elif page == "Extraction":
             _extract(workbench, active, use_rerank)
-        with chunks_tab:
-            _chunks(record)
+        else:
+            _workflow(workbench, active, use_rerank)
+
+
+def _viewer(workbench, record) -> None:
+    with st.container(border=True):
+        st.subheader("Source document")
+        st.caption(record.filename)
+        key = f"page:{record.doc_id}"
+        chosen = st.number_input("Page", min_value=1, max_value=max(1, record.page_count), step=1, key=key)
+        focus = st.session_state.get(f"focus:{record.doc_id}")
+        chunk = next((chunk for chunk in record.chunks if chunk.chunk_id == focus), None)
+        boxes = [box for box in (chunk.boxes or []) if box["page"] == chosen] if chunk else []
+        note = f"Highlighted evidence · {focus}" if boxes else "Choose a citation to open its source page."
+        if chunk and chunk.page_start <= chosen <= chunk.page_end and not boxes:
+            note = f"Source page · {focus} · highlight geometry unavailable"
+        _show_page(workbench.source_pdf(record.doc_id), chosen, boxes, caption=note)
+
+
+def _evaluation() -> None:
+    cols = st.columns(3)
+    cols[0].metric("Held-out questions", 8, border=True)
+    cols[1].metric("Source-text chunks", 108, border=True)
+    cols[2].metric("Retrieval depth", 5, border=True)
+    modes = pd.DataFrame([
+        ("BM25", 1.000, 0.938, 1.000, 0.0002),
+        ("Dense", 1.000, 1.000, 1.000, 0.0177),
+        ("Hybrid", 1.000, 1.000, 1.000, 0.0177),
+        ("Hybrid + rerank", 1.000, 1.000, 1.000, 0.4765),
+    ], columns=["Mode", "Recall@5", "MRR", "Page accuracy", "Mean latency (s)"])
+    st.subheader("Recorded BGE comparison")
+    st.dataframe(modes, hide_index=True, column_config={
+        name: st.column_config.NumberColumn(format="%.4f" if name == "Mean latency (s)" else "%.3f")
+        for name in modes.columns[1:]
+    })
+    st.bar_chart(modes, x="Mode", y="Mean latency (s)", horizontal=True, color="#147b83")
+    st.info("Dense and hybrid tied on all measured accuracy metrics. Reranking increased mean latency without an accuracy gain on this set.")
+    st.caption("The eight questions use a small, easy corpus built from source text. OCR, parsed-PDF quality, and answer correctness were outside this benchmark. Source: scripts/eval_retrieval_bge.py.")
 
 
 def _show_page(pdf_path: Path, page_number: int, boxes: list[dict], *, caption: str) -> None:
@@ -202,7 +361,6 @@ def _index_corpus(workbench: Workbench) -> None:
         ("helios_parts_spec.pdf", False),
         ("helios_ops_runbook.pdf", False),
         ("helios_q3_report.pdf", False),
-        ("docling_technical_report.pdf", False),
         ("helios_invoice_scan.pdf", True),
     ]
     for name, scan in files:
@@ -211,7 +369,7 @@ def _index_corpus(workbench: Workbench) -> None:
             _index_path(workbench, path, name, ocr=scan)
 
 
-def _index_upload(workbench: Workbench, upload, ocr: bool) -> None:
+def _index_upload(workbench: Workbench, upload, ocr: bool) -> bool:
     suffix = Path(upload.name).suffix.lower() or ".pdf"
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as handle:
         handle.write(upload.getvalue())
@@ -220,135 +378,150 @@ def _index_upload(workbench: Workbench, upload, ocr: bool) -> None:
         _index_path(workbench, temporary, upload.name, ocr=ocr)
     except (DocumentParseError, GenerationError, OSError) as exc:
         st.error(str(exc))
+        return False
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def _chat(workbench: Workbench, record, use_rerank: bool) -> None:
-    doc_id = record.doc_id
-    store = st.session_state.setdefault("chats", {})
-    history = store.setdefault(doc_id, [])
+def _conversation(workbench, record, use_rerank: bool, library: bool) -> None:
+    identity = "__library__" if library else record.doc_id
+    history = st.session_state.setdefault("chats", {}).setdefault(identity, [])
+    if not history:
+        st.info("Ask a question grounded in the indexed evidence. Follow-ups use this conversation for context.")
+    else:
+        st.button("Clear conversation", key=f"clear:{identity}", on_click=history.clear)
     for index, message in enumerate(history):
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
             if message["role"] == "assistant":
-                _render_answer_meta(message, record, f"hist-{index}")
-
-    question = st.chat_input("Ask a question that the document can answer")
+                _render_answer_meta(message, record if not library else None, f"{identity}-{index}")
+    question = st.chat_input("Ask across the library" if library else "Ask about this PDF", key=f"ask:{identity}")
     if not question:
         return
-    history.append({"role": "user", "content": question})
+    prior = [{"role": item["role"], "content": item["content"]} for item in history]
     with st.chat_message("user"):
         st.markdown(question)
     with st.chat_message("assistant"):
         try:
-            prior = [{"role": item["role"], "content": item["content"]} for item in history[:-1]]
-            result = workbench.ask(doc_id, question, prior, use_rerank=use_rerank)
+            with st.spinner("Retrieving evidence and generating an answer…"):
+                result = (workbench.ask_library(question, prior, use_rerank=use_rerank) if library
+                          else workbench.ask(record.doc_id, question, prior, use_rerank=use_rerank))
         except (GenerationError, KeyError) as exc:
             st.error(str(exc))
-            history.pop()
             return
         st.markdown(result.text)
         payload = _result_payload(result)
-        _render_answer_meta(payload, record, "live")
-        history.append({"role": "assistant", "content": result.text, **payload})
+        _render_answer_meta(payload, record if not library else None, f"{identity}-{len(history)+1}")
+    history.extend([{"role": "user", "content": question}, {"role": "assistant", "content": result.text, **payload}])
 
 
-def _chat_library(workbench: Workbench, use_rerank: bool) -> None:
-    store = st.session_state.setdefault("chats", {})
-    history = store.setdefault("__library__", [])
-    for index, message in enumerate(history):
-        with st.chat_message(message["role"]):
-            st.markdown(message["content"])
-            if message["role"] == "assistant":
-                _render_answer_meta(message, None, f"lib-{index}")
-    question = st.chat_input("Ask across the indexed documents", key="library-question")
-    if not question:
-        return
-    history.append({"role": "user", "content": question})
-    with st.chat_message("user"):
-        st.markdown(question)
-    with st.chat_message("assistant"):
-        try:
-            prior = [{"role": item["role"], "content": item["content"]} for item in history[:-1]]
-            result = workbench.ask_library(question, prior, use_rerank=use_rerank)
-        except GenerationError as exc:
-            st.error(str(exc))
-            history.pop()
-            return
-        st.markdown(result.text)
-        payload = _result_payload(result)
-        _render_answer_meta(payload, None, "lib-live")
-        history.append({"role": "assistant", "content": result.text, **payload})
-
-
-def _extract(workbench: Workbench, record, use_rerank: bool) -> None:
-    doc_id = record.doc_id
-    mode = st.radio("Mode", ["Summarise", "Structured fields"], horizontal=True)
+def _extract(workbench, record, use_rerank: bool) -> None:
+    st.subheader("Field extraction & summaries")
+    mode = st.radio("Mode", ["Structured fields", "Summarise"], horizontal=True)
     preset = st.selectbox("Preset", ["Custom"] + list(PRESETS))
     default = "" if preset == "Custom" else PRESETS[preset]
-    instruction = st.text_area("Instruction", value=default, height=90)
-    token = f"{doc_id}:{mode}:{instruction}"
-    run_col, flow_col = st.columns(2)
-    if flow_col.button("Run class workflow", use_container_width=True):
+    instruction = st.text_area("Instruction", value=default, height=100, key=f"instruction:{record.doc_id}:{preset}")
+    token = (record.doc_id, mode, instruction)
+    if mode == "Summarise":
+        st.caption("Long-document summaries use chunk digests that can omit middle text and table rows.")
+    if st.button("Run analysis", type="primary", width="stretch"):
         try:
-            with st.spinner(f"Workflow for {record.classification}"):
-                payload = workbench.run_workflow(doc_id, use_rerank=use_rerank)
+            with st.spinner("Reading the indexed evidence…"):
+                result = (workbench.summarise(record.doc_id, focus=instruction) if mode == "Summarise"
+                          else workbench.extract(record.doc_id, instruction, use_rerank=use_rerank))
+            st.session_state["extract_token"] = token
+            st.session_state["extract_result"] = result
         except GenerationError as exc:
             st.error(str(exc))
-            return
-        decision = payload.get("decision", "review")
-        label = f"Workflow {decision} · {record.filename} · {payload['classification']}"
-        if decision == "pass":
-            st.success(label)
-        elif decision == "fail":
-            st.error(label)
-        else:
-            st.warning(label)
+    result = st.session_state.get("extract_result") if st.session_state.get("extract_token") == token else None
+    if result is not None:
+        _inference_caption(result.inference)
+        st.caption(f"{result.chunks_used} of {result.chunks_total} chunks in context")
+        for warning in result.warnings:
+            st.warning(warning)
+        if result.summary:
+            st.markdown(result.summary)
+        if result.fields:
+            st.subheader("Fields and evidence")
+            st.dataframe(pd.DataFrame(result.fields), hide_index=True)
+        _exports(asdict(result), result.fields, "extraction")
+        if result.citations:
+            st.subheader("Citations")
+            _citation_cards(result.citations, record, "extract")
+    _parser_tables(record)
+
+
+def _exports(payload: dict, fields: list[dict], name: str) -> None:
+    columns = st.columns(2)
+    columns[0].download_button("Download JSON", json.dumps(payload, indent=2), f"{name}.json",
+                               mime="application/json", width="stretch")
+    if fields:
+        frame = pd.DataFrame(fields)
+        # Prefix spreadsheet control characters before exporting untrusted values.
+        for column in frame.columns:
+            frame[column] = frame[column].map(
+                lambda value: "'" + value if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")) else value
+            )
+        columns[1].download_button("Download CSV", frame.to_csv(index=False), f"{name}.csv", mime="text/csv", width="stretch")
+
+
+def _parser_tables(record) -> None:
+    st.subheader("Parser tables")
+    st.caption("Text-position grids are recovered and unverified. Merged-cell span geometry may be incomplete.")
+    tables = tables_from_chunks(record.chunks)
+    if not tables:
+        st.info("The parser did not detect a table in this document.")
+    for table in tables:
+        part = f" · part {table['part']}/{table['parts']}" if table.get("part") else ""
+        st.markdown(f"**{table['section']}** · page {table['page']} · `{table['citation_id']}`{part}")
+        st.dataframe(pd.DataFrame(table["rows"], columns=table["columns"]), hide_index=True)
+        st.button("Show table on page", key=f"table:{table['citation_id']}", on_click=_focus_doc,
+                  args=(record.doc_id, table["citation_id"], table["page"]))
+
+
+def _workflow(workbench, record, use_rerank: bool) -> None:
+    st.subheader(f"{record.classification.replace('_', ' ').title()} checklist")
+    st.write(instruction_for(record.classification))
+    path = workbench.workspace.path_for(record.doc_id) / "workflow.json"
+    payload = None
+    if path.is_file():
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            st.warning("The saved workflow could not be opened.")
+    if st.button("Run class workflow", type="primary", width="stretch"):
+        try:
+            with st.spinner("Checking extracted fields against their sources…"):
+                payload = workbench.run_workflow(record.doc_id, use_rerank=use_rerank)
+        except GenerationError as exc:
+            st.error(str(exc))
+    if payload is None:
+        return
+    decision = payload.get("decision", "review")
+    render = {"pass": st.success, "fail": st.error}.get(decision, st.warning)
+    render(f"{decision.title()} · {record.filename}")
+    _inference_caption(payload.get("inference"))
+    st.caption(f"Saved workflow · {payload.get('created_at', '')}")
+    if payload.get("summary"):
         st.markdown(payload["summary"])
-        if payload.get("accepted_fields"):
-            st.subheader("Accepted fields")
-            st.dataframe(pd.DataFrame(payload["accepted_fields"]), hide_index=True)
-        if payload.get("rejected_fields"):
-            st.subheader("Rejected fields")
-            st.caption("A field is rejected when its quote is missing from the cited chunk.")
-            st.dataframe(pd.DataFrame(payload["rejected_fields"]), hide_index=True)
-        return
-    if run_col.button("Run", type="primary", use_container_width=True):
-        try:
-            with st.spinner("Reading the indexed chunks"):
-                if mode == "Summarise":
-                    result = workbench.summarise(doc_id, focus=instruction)
-                else:
-                    result = workbench.extract(doc_id, instruction, use_rerank=use_rerank)
-        except GenerationError as exc:
-            st.error(str(exc))
-            return
-        st.session_state["extract_token"] = token
-        st.session_state["extract_result"] = result
-    result = st.session_state.get("extract_result")
-    if result is None or st.session_state.get("extract_token") != token:
-        st.caption("Run uses the indexed chunks. Summaries cite chunk ids. Structured tables are copied from the parser.")
-        return
-    st.caption(f"Model {result.model} · {result.chunks_used} of {result.chunks_total} chunks in context")
-    for warning in result.warnings:
+    for label, key in (("Accepted fields", "accepted_fields"), ("Fields requiring review", "rejected_fields")):
+        if payload.get(key):
+            st.subheader(label)
+            st.dataframe(pd.DataFrame(payload[key]), hide_index=True)
+    for warning in payload.get("warnings", []):
         st.warning(warning)
-    if result.summary:
-        st.markdown(result.summary)
-    if result.fields:
-        st.subheader("Fields")
-        st.dataframe(pd.DataFrame(result.fields), hide_index=True)
-    if result.tables:
-        st.subheader("Tables from the parser")
-        st.caption("These grids are the Docling cells, not text the model retyped.")
-        for table in result.tables:
-            part = f" · part {table['part']}/{table['parts']}" if table.get("part") else ""
-            st.markdown(f"**{table['section']}** · page {table['page']} · `{table['citation_id']}`{part}")
-            frame = pd.DataFrame(table["rows"], columns=table["columns"])
-            st.dataframe(frame, hide_index=True)
-    if result.citations:
-        st.subheader("Citations")
-        _citation_cards(result.citations, record, "extract")
+    _exports(payload, payload.get("fields", []), "workflow")
+
+
+def _inference_caption(receipt) -> None:
+    if not receipt or not receipt.get("run_id"):
+        return
+    reported = receipt.get("reported_model")
+    configured = receipt.get("configured_model") or "composer-2.5"
+    model = f"Cursor reported {reported}" if reported else f"{configured} configured via dashboard · REST model identity unavailable"
+    elapsed = receipt.get("duration_ms") or receipt.get("latency_ms")
+    latency = f" · {elapsed / 1000:.1f} s" if isinstance(elapsed, (int, float)) else ""
+    st.caption(f"Cursor Cloud Agent · {model}{latency} · Run {receipt['run_id']}")
 
 
 def _chunks(record) -> None:
@@ -358,7 +531,7 @@ def _chunks(record) -> None:
             {
                 "id": chunk.chunk_id,
                 "type": chunk.kind,
-                "pages": chunk.page_start if chunk.page_start == chunk.page_end else f"{chunk.page_start}–{chunk.page_end}",
+                "pages": str(chunk.page_start) if chunk.page_start == chunk.page_end else f"{chunk.page_start}–{chunk.page_end}",
                 "section": chunk.section_label,
                 "chars": len(chunk.text),
                 "preview": chunk.text[:180].replace("\n", " "),
@@ -368,7 +541,7 @@ def _chunks(record) -> None:
         st.info("No chunks were produced.")
         return
     st.dataframe(pd.DataFrame(rows), hide_index=True)
-    choice = st.selectbox("Open a chunk", [row["id"] for row in rows])
+    choice = st.selectbox("Open a chunk", [row["id"] for row in rows], key=f"chunk:{record.doc_id}")
     chunk = next(item for item in record.chunks if item.chunk_id == choice)
     st.code(chunk.prompt_block(), language="markdown")
     if chunk.table_rows and chunk.table_columns:
@@ -381,6 +554,7 @@ def _result_payload(result) -> dict:
         "uncited": result.uncited,
         "unknown": result.unknown_citations,
         "model": result.model,
+        "inference": result.inference,
         "warnings": list(getattr(result, "warnings", []) or []),
         "hits": [
             {
@@ -418,19 +592,16 @@ def _citation_dict(citation) -> dict:
     }
 
 
-def _focus(record, chunk_id: str, page: int) -> None:
-    _focus_doc(record.doc_id, chunk_id, page)
-
-
 def _focus_doc(doc_id: str, chunk_id: str, page: int) -> None:
     st.session_state["viewer_id"] = doc_id
     st.session_state[f"focus:{doc_id}"] = chunk_id
     st.session_state[f"page:{doc_id}"] = int(page)
-    st.rerun()
 
 
 def _render_answer_meta(message: dict, record, key_prefix: str) -> None:
-    if message.get("model"):
+    if message.get("inference"):
+        _inference_caption(message["inference"])
+    elif message.get("model") and message["model"] != "composer-2.5":
         st.caption(f"Model {message['model']}")
     for warning in message.get("warnings") or []:
         st.warning(warning)
@@ -484,11 +655,12 @@ def _citation_cards(citations, record, key_prefix: str) -> None:
                 st.dataframe(pd.DataFrame(rows, columns=columns), hide_index=True)
             else:
                 st.write(excerpt)
-            if doc_id and st.button("Show on page", key=f"{key_prefix}-{doc_id}-{chunk_id}-{index}"):
-                _focus_doc(doc_id, chunk_id, pages)
+            if doc_id:
+                for page in range(pages, page_end + 1):
+                    label = "Show on page" if pages == page_end else f"Show on page {page}"
+                    st.button(label, key=f"{key_prefix}-{doc_id}-{chunk_id}-{index}-{page}",
+                              on_click=_focus_doc, args=(doc_id, chunk_id, page))
 
 
 if __name__ == "__main__":
-    main()
-else:
     main()

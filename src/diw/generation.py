@@ -37,6 +37,7 @@ class ChatResult:
     hits: list[Hit]
     model: str
     warnings: list[str] = field(default_factory=list)
+    inference: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -49,6 +50,7 @@ class ExtractResult:
     model: str
     chunks_used: int
     chunks_total: int
+    inference: dict = field(default_factory=dict)
 
 
 def model_unavailable(exc: Exception) -> bool:
@@ -305,6 +307,7 @@ class GroundedGenerator:
     def __init__(self, llm, *, context_chars: int = 24000) -> None:
         self.llm = llm
         self.context_chars = context_chars
+        self.single_call = getattr(llm, "single_call", False)
 
     def answer(
         self,
@@ -352,7 +355,7 @@ class GroundedGenerator:
         raw = self.llm.complete(messages, temperature=0.1, max_tokens=1200)
         text, citations, unknown = resolve_citations(raw, hits)
         warnings: list[str] = []
-        if not citations and "does not state" not in text.lower():
+        if not citations and "does not state" not in text.lower() and not self.single_call:
             repaired = self.llm.complete(
                 messages
                 + [
@@ -370,6 +373,9 @@ class GroundedGenerator:
             )
             text, citations, unknown = resolve_citations(repaired, hits)
             warnings.append("The first answer had no citations, so it was rewritten against the same sources.")
+        if not citations and self.single_call:
+            warnings.append("No source citation was resolved for this answer. Treat any factual claim as unverified.")
+        warnings.extend(numeric_claim_warnings(text, hits))
         return ChatResult(
             text=text,
             citations=citations,
@@ -409,6 +415,8 @@ class GroundedGenerator:
                 f"Table digests omit middle rows for {len(trimmed)} table chunk(s): {shown}. "
                 "Those rows stay in the index and are not in the summary prompt."
             )
+        if self.single_call and len(batches) > 1:
+            raise GenerationError("The digest exceeds one Composer run. Extract specific fields or ask focused questions.")
         if len(batches) == 1:
             result = self._summarise_digests(batches[0], filename=filename, focus=focus)
         else:
@@ -455,7 +463,9 @@ class GroundedGenerator:
         raw = self.llm.complete(messages, temperature=0.0, max_tokens=1800, json_mode=True)
         try:
             payload = parse_json_object(raw)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError) as exc:
+            if self.single_call:
+                raise GenerationError("Composer returned invalid extraction JSON. The completed run was recorded.") from exc
             repair = self.llm.complete(
                 [
                     {"role": "system", "content": "Return only a valid JSON object. No prose, no fence."},
@@ -672,6 +682,28 @@ def resolve_citations(answer: str, hits: list[Hit]) -> tuple[str, list[Citation]
         if cite_id in allowed
     ]
     return cleaned, citations, list(dict.fromkeys(unknown))
+
+
+def numeric_claim_warnings(text: str, hits: list[Hit]) -> list[str]:
+    """Flag numbers the cited chunks do not literally contain."""
+    by_id = {_hit_alias(hit): hit.chunk.text for hit in hits}
+    number = re.compile(r"(?<![\w-])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![\w-])")
+    warnings = []
+    for line in text.splitlines():
+        for part in re.split(r"(?<=[.!?])\s+(?!\[[cs]\d)", line):
+            refs = _CITE.findall(part)
+            if not refs:
+                continue
+            claim = re.sub(r"^\s*\d+[.)]\s+", "", _CITE.sub("", part))
+            said = {value.replace(",", "") for value in number.findall(claim)}
+            shown = {
+                value.replace(",", "") for ref in refs for value in number.findall(by_id.get(ref, ""))
+            }
+            if said - shown:
+                warnings.append(
+                    "Numeric claims to review against their citations: " + ", ".join(sorted(said - shown))
+                )
+    return list(dict.fromkeys(warnings))
 
 
 def uncited_sentences(text: str) -> list[str]:

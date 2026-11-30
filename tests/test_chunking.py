@@ -52,3 +52,12 @@ def test_large_tables_split_on_rows_and_repeat_the_header():
         assert "Schedule" in chunk.section_label
         seen.extend(chunk.table_rows or [])
     assert seen == rows
+
+
+def test_page_bounded_chunks_cite_only_their_source_page():
+    chunks = chunk_blocks([
+        ParsedBlock("text", "Earlier pages omit the closure code.", page=3),
+        ParsedBlock("text", "Closure code ZZ-1009 confirms final inspection.", page=4),
+    ], page_boundaries=True)
+    assert [(chunk.page_start, chunk.page_end) for chunk in chunks] == [(3, 3), (4, 4)]
+    assert "ZZ-1009" in chunks[1].text

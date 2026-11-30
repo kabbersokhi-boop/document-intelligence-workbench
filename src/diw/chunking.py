@@ -20,6 +20,7 @@ def chunk_blocks(
     *,
     text_chars: int = TEXT_CHARS,
     table_chars: int = TABLE_CHARS,
+    page_boundaries: bool = False,
 ) -> list[Chunk]:
     chunks: list[Chunk] = []
     section: list[tuple[int, str]] = []
@@ -79,6 +80,8 @@ def chunk_blocks(
             )
             pending_caption = ""
         if block.text.strip():
+            if page_boundaries and buffer and buffer[-1].page != block.page:
+                flush()
             buffer.append(block)
     flush()
     if pending_caption:

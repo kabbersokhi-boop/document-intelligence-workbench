@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -16,9 +17,10 @@ import numpy as np
 
 from diw.chunking import chunk_blocks
 from diw.classify import classify_blocks
-from diw.config import Settings, load_settings
+from diw.config import PROJECT_ROOT, Settings, load_settings
 from diw.generation import GenerationError, GroundedGenerator, build_llm
 from diw.parsing import DoclingParser, DocumentParseError, ParseResult
+from diw.preview import PDFIUM_LOCK
 from diw.retrieval import CrossEncoderReranker, HybridRetriever, SentenceTransformerEmbedder, fuse_keyed
 from diw.store import DocumentIndex, Workspace
 from diw.textutil import tokenize
@@ -49,6 +51,18 @@ class Workbench:
         else:
             self.reranker = None
         self._llm = llm
+        self._synthetic_hashes: set[str] = set()
+        if self.settings.llm_provider == "cursor_composer":
+            samples = PROJECT_ROOT / "samples"
+            fixtures = [
+                samples / "services_agreement.pdf",
+                samples / "scanned_notice.pdf",
+                *samples.glob("corpus/helios_*.pdf"),
+                *samples.glob("regression/*.pdf"),
+            ]
+            self._synthetic_hashes = {
+                hashlib.sha256(path.read_bytes()).hexdigest() for path in fixtures if path.is_file()
+            }
         self.indexes: dict[str, DocumentIndex] = {}
         for index in self.workspace.load_all():
             self.indexes[index.record.doc_id] = index
@@ -73,7 +87,8 @@ class Workbench:
         parser = self.parser
         if ocr is not None and ocr != getattr(self.parser, "ocr", ocr):
             parser = DoclingParser(ocr=ocr, max_pages=self.settings.max_pages)
-        parsed = parser.parse(path, on_status=status)
+        with PDFIUM_LOCK:
+            parsed = parser.parse(path, on_status=status)
         doc_id = uuid4().hex[:12]
         target = self.settings.upload_dir / f"{doc_id}.pdf"
         shutil.copyfile(path, target)
@@ -116,7 +131,7 @@ class Workbench:
         status = on_status or (lambda _message: None)
         status("Classifying and chunking")
         label, reason = classify_blocks(parsed.blocks)
-        chunks = chunk_blocks(parsed.blocks)
+        chunks = chunk_blocks(parsed.blocks, page_boundaries=True)
         status(f"Embedding {len(chunks)} chunk{'s' if len(chunks) != 1 else ''}")
         embeddings = _embed_batched(self.embedder, [chunk.embed_text for chunk in chunks], status)
         record = DocumentRecord(
@@ -131,6 +146,8 @@ class Workbench:
             chunks=chunks,
             embed_model=getattr(self.embedder, "model_name", "custom"),
             pages_failed=list(parsed.pages_failed),
+            pages_processed=parsed.pages_processed if parsed.pages_processed else None,
+            pages_ocr=list(parsed.pages_ocr) if parsed.pages_processed else None,
         )
         self.workspace.save(record, embeddings)
         self.indexes[doc_id] = self.workspace.load(doc_id)
@@ -164,7 +181,7 @@ class Workbench:
         candidates = min(80, max(24, count // 3))
         return index.search(query, self.embedder, reranker, k=k, candidates=candidates)
 
-    def search_library(self, query: str, *, use_rerank: bool = True, k: int = 6):
+    def search_library(self, query: str, *, use_rerank: bool = True, k: int = 6, synthetic_only: bool = False):
         """Search every indexed document, then rank the pool on shared signals.
 
         Each document is retrieved on its own, because BM25 scores do not compare
@@ -177,6 +194,8 @@ class Workbench:
         query_tokens = tokenize(query)
         chosen: dict[tuple[str, str], tuple] = {}
         for index in self.indexes.values():
+            if synthetic_only and not self.cloud_eligible(index.record):
+                continue
             hits = wide.search(
                 query,
                 index.record.chunks,
@@ -223,6 +242,7 @@ class Workbench:
 
     def ask(self, doc_id: str, question: str, history: list[dict] | None = None, *, use_rerank: bool = True):
         index = self.get(doc_id)
+        self._require_cloud_eligible(index.record)
         retrieval_question = expand_followup(question, history)
         hits = self.search(doc_id, retrieval_question, use_rerank=use_rerank)
         result = self.generator().answer(
@@ -238,11 +258,15 @@ class Workbench:
         reason = getattr(self.reranker, "disabled_reason", "") if use_rerank else ""
         if reason:
             result.warnings.append(f"Reranking was skipped ({reason}). Results are still fused BM25 and dense ranks.")
+        self._attach_receipt(result, index.record.filename, question, doc_id)
         return result
 
     def ask_library(self, question: str, history: list[dict] | None = None, *, use_rerank: bool = True):
         retrieval_question = expand_followup(question, history)
-        hits = self.search_library(retrieval_question, use_rerank=use_rerank)
+        restricted = self.settings.llm_provider == "cursor_composer"
+        if restricted and not any(self.cloud_eligible(record) for record in self.list_documents()):
+            raise GenerationError("Index a bundled synthetic PDF to run a Composer analysis.")
+        hits = self.search_library(retrieval_question, use_rerank=use_rerank, synthetic_only=restricted)
         names = sorted({hit.filename for hit in hits if hit.filename})
         result = self.generator().answer(
             question,
@@ -258,21 +282,28 @@ class Workbench:
         reason = getattr(self.reranker, "disabled_reason", "") if use_rerank else ""
         if reason:
             result.warnings.append(f"Reranking was skipped ({reason}). Results are still fused BM25 and dense ranks.")
+        self._attach_receipt(result, "Synthetic library" if restricted else "Library", question)
         return result
 
     def summarise(self, doc_id: str, focus: str = ""):
         index = self.get(doc_id)
-        return self.generator().summarise(index.record.chunks, filename=index.record.filename, focus=focus)
+        self._require_cloud_eligible(index.record)
+        result = self.generator().summarise(index.record.chunks, filename=index.record.filename, focus=focus)
+        self._attach_receipt(result, index.record.filename, focus or "Document summary", doc_id)
+        return result
 
     def extract(self, doc_id: str, instruction: str, *, use_rerank: bool = True):
         index = self.get(doc_id)
+        self._require_cloud_eligible(index.record)
         hits = self.search(doc_id, instruction or index.record.filename, use_rerank=use_rerank)
-        return self.generator().extract(
+        result = self.generator().extract(
             index.record.chunks,
             instruction,
             filename=index.record.filename,
             hits=hits,
         )
+        self._attach_receipt(result, index.record.filename, instruction, doc_id)
+        return result
 
     def run_workflow(self, doc_id: str, *, use_rerank: bool = True) -> dict:
         """Extract with the instruction for this document's class and save workflow.json."""
@@ -295,14 +326,40 @@ class Workbench:
             "tables": result.tables,
             "warnings": result.warnings + verdict["notes"],
             "model": result.model,
+            "inference": result.inference,
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         self.workspace.write_payload(record.doc_id, "workflow.json", payload)
         return payload
 
+    def cloud_eligible(self, record: DocumentRecord) -> bool:
+        return record.sha256 in self._synthetic_hashes
+
+    def _require_cloud_eligible(self, record: DocumentRecord) -> None:
+        if self.settings.llm_provider == "cursor_composer" and not self.cloud_eligible(record):
+            raise GenerationError("Composer analysis accepts only bundled synthetic PDFs. This document is available for local inspection.")
+
+    def _attach_receipt(self, result, document: str, question: str, doc_id: str = "") -> None:
+        if not hasattr(self._llm, "record_sources"):
+            return
+        citations = [asdict(citation) for citation in result.citations]
+        for citation in citations:
+            if not citation["doc_id"]:
+                citation.update(doc_id=doc_id, filename=document)
+        warnings = list(result.warnings)
+        if hasattr(result, "uncited"):
+            warnings.extend(f"Uncited: {sentence}" for sentence in result.uncited)
+            warnings.extend(f"Unknown source: {source}" for source in result.unknown_citations)
+        result.inference = self._llm.record_sources(
+            citations, answer=getattr(result, "text", None) or getattr(result, "summary", ""),
+            document=document, question=question, warnings=warnings, fields=getattr(result, "fields", None),
+        )
+
     def generator(self) -> GroundedGenerator:
         if self._llm is None:
             self._llm = build_llm(self.settings)
+        if hasattr(self._llm, "clear_receipt"):
+            self._llm.clear_receipt()
         return GroundedGenerator(self._llm, context_chars=self.settings.context_chars)
 
 
