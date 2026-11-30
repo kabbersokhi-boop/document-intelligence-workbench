@@ -232,8 +232,8 @@ def presentation_router(bench: Workbench) -> APIRouter:
         source = bench.source_pdf(doc_id)
         if not source.is_file() or not 1 <= page <= record.page_count:
             raise HTTPException(404, "The requested source page is unavailable.")
-        if not PDFIUM_LOCK.acquire(blocking=False):
-            raise HTTPException(409, "Page preview is available after indexing finishes.")
+        if not PDFIUM_LOCK.acquire(timeout=1.0):
+            raise HTTPException(409, "The PDF renderer is busy. Try the preview again shortly.")
         try:
             boxes = [box.model_dump() for box in body.boxes if box.x0 <= box.x1 and box.y0 <= box.y1]
             image = render_page(source, page, boxes, scale=1.35)
