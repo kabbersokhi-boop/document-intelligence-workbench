@@ -5,14 +5,16 @@ from diw.demo_corpus import agreement_blocks
 from diw.generation import (
     GroundedGenerator,
     model_unavailable,
+    numeric_claim_warnings,
     pack_chunks,
     parse_json_object,
     resolve_citations,
     safe_error,
     tables_from_chunks,
     uncited_sentences,
+    value_support,
 )
-from diw.types import Hit
+from diw.types import Chunk, Hit
 
 
 class FakeLLM:
@@ -108,3 +110,16 @@ def test_pack_keeps_a_late_table_inside_a_tight_budget():
     assert truncated
     assert any(chunk.kind == "table" for chunk in packed)
     assert packed == sorted(packed, key=lambda chunk: chunk.chunk_id)
+
+
+
+def test_numeric_claims_check_decimal_values_with_adjacent_units():
+    chunk = Chunk("c001", "text", "The HS-440 tolerance is 0.05 mm.", 1, 1, [], "")
+    assert numeric_claim_warnings("HS-440 has a tolerance of 0.05mm [c001].", _hits([chunk])) == []
+    warnings = numeric_claim_warnings("Tolerance is 0.5mm [c001].", _hits([chunk]))
+    assert len(warnings) == 1 and "0.5" in warnings[0]
+
+
+def test_extracted_numeric_value_must_match_a_full_literal():
+    assert value_support("Total due", "6,391.87", "Total due 6391.87")[0] == "supported"
+    assert value_support("Total due", "391.87", "Total due 6391.87")[0] == "unsupported"

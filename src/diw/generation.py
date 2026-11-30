@@ -373,7 +373,7 @@ class GroundedGenerator:
             )
             text, citations, unknown = resolve_citations(repaired, hits)
             warnings.append("The first answer had no citations, so it was rewritten against the same sources.")
-        if not citations and self.single_call:
+        if not citations and self.single_call and "does not state" not in text.lower():
             warnings.append("No source citation was resolved for this answer. Treat any factual claim as unverified.")
         warnings.extend(numeric_claim_warnings(text, hits))
         return ChatResult(
@@ -687,7 +687,7 @@ def resolve_citations(answer: str, hits: list[Hit]) -> tuple[str, list[Citation]
 def numeric_claim_warnings(text: str, hits: list[Hit]) -> list[str]:
     """Flag numbers the cited chunks do not literally contain."""
     by_id = {_hit_alias(hit): hit.chunk.text for hit in hits}
-    number = re.compile(r"(?<![\w-])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![\w-])")
+    number = re.compile(r"(?<![\w.-])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?![\d-]|\.\d)")
     warnings = []
     for line in text.splitlines():
         for part in re.split(r"(?<=[.!?])\s+(?!\[[cs]\d)", line):
@@ -831,7 +831,7 @@ def tables_from_chunks(chunks: list[Chunk]) -> list[dict]:
     return tables
 
 
-_VALUE_NUMBER = re.compile(r"\d+(?:\.\d+)?%?")
+_VALUE_NUMBER = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
 _VALUE_UNITS = ("mm", "kg", "nm", "usd", "eur", "gbp", "hours", "hour", "days", "day", "minutes", "minute", "%")
 _VALUE_STOP = {
     "this", "that", "with", "from", "have", "were", "been", "into", "only", "when",
@@ -851,9 +851,9 @@ def value_support(name: str, value: str, quote: str) -> tuple[str, str]:
     if not quote.strip():
         return "missing_quote", "The field has no evidence quote."
     quote_folded = quote.casefold()
+    quoted_numbers = _field_numbers(quote)
     for number in _VALUE_NUMBER.findall(value):
-        plain = number[:-1] if number.endswith("%") else number
-        if number not in quote and plain not in quote:
+        if number.replace(",", "") not in quoted_numbers:
             return "unsupported", f"The quote does not contain the value {number}."
     for unit in _VALUE_UNITS:
         if re.search(rf"(?<![a-z]){re.escape(unit)}(?![a-z])", value.casefold()) and not re.search(
@@ -873,13 +873,17 @@ def value_support(name: str, value: str, quote: str) -> tuple[str, str]:
     return "supported", ""
 
 
+def _field_numbers(text: str) -> set[str]:
+    return {number.replace(",", "") for number in _VALUE_NUMBER.findall(text)}
+
+
 def _table_row_conflict(name: str, value: str, quote: str) -> bool:
-    numbers = _VALUE_NUMBER.findall(value)
+    numbers = _field_numbers(value)
     name_tokens = re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+|[a-z]{4,}", name.casefold())
     lines = [line for line in quote.splitlines() if line.strip()]
     if len(lines) < 2 or not numbers or not name_tokens:
         return False
-    number_lines = {index for index, line in enumerate(lines) if any(number in line for number in numbers)}
+    number_lines = {index for index, line in enumerate(lines) if numbers & _field_numbers(line)}
     name_lines = {
         index
         for index, line in enumerate(lines)

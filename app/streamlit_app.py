@@ -134,7 +134,7 @@ def main() -> None:
             st.write("Upload a PDF or index the supplied synthetic fixtures from Library.")
             st.button("Open Library", on_click=_navigate, args=("Library",), type="primary")
     else:
-        _document_workspace(page, workbench, records, use_rerank, composer)
+        _document_workspace(page, workbench, records, use_rerank, composer, runs)
 
 
 def _navigate(page: str) -> None:
@@ -194,6 +194,9 @@ def _overview(records, runs, settings) -> None:
                 st.caption(f"Saved analysis · {run.get('document', '')}")
                 st.write(run["display_answer"])
                 _inference_caption(run)
+                if run.get("citations"):
+                    st.button("Open saved analysis", key=f"saved:{run['run_id']}", on_click=_open_saved_analysis,
+                              args=(run,))
                 if run.get("fields"):
                     st.dataframe(pd.DataFrame(run["fields"]), hide_index=True)
                 for warning in run.get("warnings", []):
@@ -272,7 +275,20 @@ def _open_document(doc_id: str) -> None:
     _navigate("Document Analyst")
 
 
-def _document_workspace(page, workbench, records, use_rerank, composer) -> None:
+def _open_saved_analysis(run: dict) -> None:
+    st.session_state["saved_run"] = run["run_id"]
+    source = run["citations"][0]
+    if source.get("doc_id"):
+        _focus_doc(source["doc_id"], source["chunk_id"], source["page_start"])
+    _navigate("Document Analyst")
+
+
+def _document_workspace(page, workbench, records, use_rerank, composer, runs) -> None:
+    if page == "Document Analyst" and st.session_state.get("saved_run"):
+        saved = next((run for run in runs if run["run_id"] == st.session_state["saved_run"]), None)
+        if saved:
+            _saved_analysis_workspace(workbench, records, saved)
+            return
     controls, options = st.columns([1.1, 1], gap="large")
     with controls:
         by_id = {record.doc_id: record for record in records}
@@ -298,6 +314,26 @@ def _document_workspace(page, workbench, records, use_rerank, composer) -> None:
             _extract(workbench, active, use_rerank)
         else:
             _workflow(workbench, active, use_rerank)
+
+
+def _saved_analysis_workspace(workbench, records, run: dict) -> None:
+    st.button("Back to live conversation", on_click=st.session_state.pop, args=("saved_run", None))
+    by_id = {record.doc_id: record for record in records}
+    viewer = by_id.get(st.session_state.get("viewer_id"))
+    source, analysis = st.columns([1.02, 1], gap="large")
+    with source:
+        if viewer:
+            _viewer(workbench, viewer)
+        else:
+            st.info("This source PDF is no longer in the library. The saved evidence is still available.")
+    with analysis:
+        st.subheader("Saved analysis")
+        st.write(run.get("question", ""))
+        st.markdown(run["display_answer"])
+        if run.get("fields"):
+            st.dataframe(pd.DataFrame(run["fields"]), hide_index=True)
+        _render_answer_meta({"inference": run, "citations": run.get("citations", []),
+                             "warnings": run.get("warnings", [])}, None, "saved-analysis")
 
 
 def _viewer(workbench, record) -> None:

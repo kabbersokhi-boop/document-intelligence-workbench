@@ -134,3 +134,24 @@ def test_earlier_request_can_collect_answer_after_unrelated_reconciliation(tmp_p
         ask(adapter(tmp_path, cursor), "A different question")
     assert ask(adapter(tmp_path, cursor)) == "30 Nm [c001]"
     assert len(cursor.posts) == 1
+
+
+def test_two_adapters_sharing_ledger_cannot_overspend_one_slot(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    cursor = Cursor()
+    barrier = Barrier(2)
+
+    def submit(question):
+        barrier.wait(timeout=2)
+        try:
+            return ask(adapter(tmp_path, cursor), question)
+        except GenerationError as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, ["Question one", "Question two"]))
+    assert results.count("30 Nm [c001]") == 1
+    assert sum("exhausted" in result for result in results) == 1
+    assert len(cursor.posts) == 1
