@@ -23,6 +23,8 @@ os.environ.setdefault("OMP_NUM_THREADS", "4")
 
 _SKIP_LABELS = {"page_header", "page_footer", "furniture", "picture", "chart"}
 _HEADING_LABELS = {"title", "section_header"}
+_TEXT_LAYER_MIN = 40
+_LARGE_IMAGE_RATIO = 0.08
 
 
 class DocumentParseError(Exception):
@@ -36,6 +38,9 @@ class ParseResult:
     pages_failed: list[int] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     figures_skipped: int = 0
+    pages_processed: int = 0
+    pages_blank: list[int] = field(default_factory=list)
+    pages_ocr: list[int] = field(default_factory=list)
 
 
 class DoclingParser:
@@ -68,51 +73,68 @@ class DoclingParser:
                 f"This PDF has {page_count} pages. Only the first {self.max_pages} were processed."
             )
 
-        use_ocr = self.ocr
-        if use_ocr and text_layer_is_rich(path, limited):
-            use_ocr = False
+        counts = page_text_counts(path, limited)
+        image_pages = set(pages_with_large_images(path, limited))
+        ocr_required = ocr_required_pages(counts, image_pages, enabled=self.ocr, page_count=limited)
+        if not self.ocr:
+            skipped = [
+                number
+                for number in range(1, limited + 1)
+                if counts.get(number, 0) < _TEXT_LAYER_MIN or number in image_pages
+            ]
+            if skipped:
+                warnings.append(
+                    "OCR is off. These pages look scanned or image-backed and were not OCR'd: "
+                    + _format_pages(skipped)
+                    + "."
+                )
+        both = [number for number in ocr_required if counts.get(number, 0) >= _TEXT_LAYER_MIN]
+        if both:
             warnings.append(
-                "This PDF has a text layer, so OCR was turned off. Image-only pages inside a mixed file can be missed."
+                "These pages have a text layer and a large image, so full-page OCR still runs on them: "
+                + _format_pages(both)
+                + "."
             )
-        self._active_ocr = use_ocr
+        runs = group_page_runs(limited, set(ocr_required))
         self._converter = None
-        batch = 4 if use_ocr else 10
-        # One converter is reused. The timeout has to cover the largest batch.
-        self.page_timeout_s = (150 if use_ocr else 45) * batch
+        self._active_ocr = None
 
         status(f"Parsing {path.name} with Docling ({limited} page{'s' if limited != 1 else ''})")
-        if limited > 12:
-            warnings.append(f"Long file: parsing in batches of {batch} pages.")
-            blocks, page_warnings, failed, figures = self._parse_windows(path, limited, batch, status)
-            warnings.extend(page_warnings)
-        else:
-            try:
-                result = self._convert(path, (1, limited) if limited != page_count or limited > 1 else None)
-                doc_warnings: list[str] = []
-                blocks, figures = blocks_from_document(result.document, doc_warnings)
-                partial = _partial_warning(result)
-                if partial:
-                    warnings.append(partial)
-                warnings.extend(doc_warnings)
-                if _alphanumeric(blocks) < 40:
-                    warnings.append("Full-document parse returned almost no text. Retrying page by page.")
-                    page_blocks, page_warnings, failed, figures = self._parse_pages(path, 1, limited, status)
-                    warnings.extend(page_warnings)
-                    if _alphanumeric(page_blocks) > _alphanumeric(blocks):
-                        blocks = page_blocks
-                    else:
-                        failed = []
-                else:
-                    failed = []
-            except DocumentParseError:
-                raise
-            except Exception as exc:
-                warnings.append(
-                    f"Full-document parse failed ({type(exc).__name__}: {exc}). Falling back to page-level processing."
+        blocks: list[ParsedBlock] = []
+        failed: list[int] = []
+        figures = 0
+        for use_ocr, start, end in runs:
+            full_page = use_ocr and any(
+                number in image_pages and counts.get(number, 0) >= _TEXT_LAYER_MIN
+                for number in range(start, end + 1)
+            )
+            self._set_ocr(use_ocr, full_page=full_page)
+            span = end - start + 1
+            batch = 4 if use_ocr else 10
+            if span > 12:
+                warnings.append(f"Pages {start}–{end}: parsing in batches of {batch} pages.")
+                window, page_warnings, page_failed, page_figures = self._parse_windows(
+                    path, start, end, batch, status
                 )
-                blocks, page_warnings, failed, figures = self._parse_pages(path, 1, limited, status)
-                warnings.extend(page_warnings)
+            else:
+                window, page_warnings, page_failed, page_figures = self._parse_span(path, start, end, status)
+            blocks.extend(window)
+            warnings.extend(page_warnings)
+            failed.extend(page_failed)
+            figures += page_figures
 
+        supplement_missing_layout(path, blocks, limited, warnings)
+        blank = blank_pages(blocks, limited, failed)
+        warnings.append(
+            f"Coverage: total={page_count} processed={limited} failed={len(failed)} "
+            f"blank={len(blank)} ocr_required={len(ocr_required)}."
+        )
+        if failed:
+            warnings.append("Failed pages: " + _format_pages(failed) + ".")
+        if blank:
+            warnings.append("Blank pages: " + _format_pages(blank) + ".")
+        if ocr_required:
+            warnings.append("OCR-required pages: " + _format_pages(ocr_required) + ".")
         warnings.extend(_difficulty_notes(blocks, limited, failed))
         if not blocks:
             warnings.append("No text or tables were extracted.")
@@ -122,24 +144,80 @@ class DoclingParser:
             pages_failed=failed,
             warnings=_unique(warnings),
             figures_skipped=figures,
+            pages_processed=limited,
+            pages_blank=blank,
+            pages_ocr=ocr_required,
         )
 
+    def _set_ocr(self, use_ocr: bool, *, full_page: bool = False) -> None:
+        if (
+            getattr(self, "_active_ocr", None) == use_ocr
+            and getattr(self, "_full_page_ocr", False) == full_page
+            and self._converter is not None
+        ):
+            return
+        self._active_ocr = use_ocr
+        self._full_page_ocr = full_page
+        self._converter = None
+        batch = 4 if use_ocr else 10
+        self.page_timeout_s = (150 if use_ocr else 45) * batch
+
+    def _parse_span(
+        self, path: Path, start: int, end: int, status
+    ) -> tuple[list[ParsedBlock], list[str], list[int], int]:
+        warnings: list[str] = []
+        # Always pass the absolute span. A bare convert() would read every
+        # page, including a later scanned page that this run is not meant to OCR.
+        page_range = (start, end)
+        try:
+            result = self._convert(path, page_range)
+            doc_warnings: list[str] = []
+            blocks, figures = blocks_from_document(result.document, doc_warnings)
+            align_pages(blocks, start, end)
+            if start == end:
+                _force_page(blocks, start)
+            for note in _conversion_notes(result):
+                warnings.append(f"Pages {start}–{end}: {note}" if start != end else f"Page {start}: {note}")
+            warnings.extend(doc_warnings)
+            if _alphanumeric(blocks) < 40 and end > start:
+                warnings.append(f"Pages {start}–{end} returned almost no text. Retrying page by page.")
+                page_blocks, page_warnings, failed, figures = self._parse_pages(path, start, end, status)
+                warnings.extend(page_warnings)
+                if _alphanumeric(page_blocks) > _alphanumeric(blocks):
+                    blocks = page_blocks
+                else:
+                    failed = []
+            else:
+                failed = []
+            return blocks, warnings, failed, figures
+        except DocumentParseError:
+            raise
+        except Exception as exc:
+            warnings.append(
+                f"Pages {start}–{end} failed ({type(exc).__name__}: {exc}). Falling back to page-level processing."
+            )
+            blocks, page_warnings, failed, figures = self._parse_pages(path, start, end, status)
+            warnings.extend(page_warnings)
+            return blocks, warnings, failed, figures
+
     def _parse_windows(
-        self, path: Path, pages: int, batch: int, status
+        self, path: Path, first: int, last: int, batch: int, status
     ) -> tuple[list[ParsedBlock], list[str], list[int], int]:
         blocks: list[ParsedBlock] = []
         warnings: list[str] = []
         failed: list[int] = []
         figures = 0
-        start = 1
-        while start <= pages:
-            end = min(pages, start + batch - 1)
-            status(f"Parsing pages {start}–{end} of {pages}")
+        start = first
+        while start <= last:
+            end = min(last, start + batch - 1)
+            status(f"Parsing pages {start}–{end} of {last}")
             try:
                 result = self._convert(path, (start, end))
                 page_warnings: list[str] = []
                 window, page_figures = blocks_from_document(result.document, page_warnings)
                 align_pages(window, start, end)
+                for note in _conversion_notes(result):
+                    warnings.append(f"Pages {start}–{end}: {note}")
                 if _alphanumeric(window) < 20 and (end > start):
                     raise RuntimeError("batch returned almost no text")
                 figures += page_figures
@@ -206,6 +284,11 @@ class DoclingParser:
 
         options = PdfPipelineOptions()
         options.do_ocr = getattr(self, "_active_ocr", self.ocr)
+        if getattr(self, "_full_page_ocr", False):
+            # A text layer otherwise lets Docling skip the scanned region on that same page.
+            from docling.datamodel.pipeline_options import OcrMode
+
+            options.ocr_options.mode = OcrMode.FULL_PAGE
         options.do_table_structure = True
         table_options = TableStructureOptions(do_cell_matching=True)
         try:
@@ -413,6 +496,339 @@ def align_pages(blocks: list[ParsedBlock], start: int, end: int) -> None:
                     box["page"] = int(box["page"]) + shift
 
 
+def ocr_required_pages(
+    counts: dict[int, int], image_pages: set[int], *, enabled: bool, page_count: int
+) -> list[int]:
+    """Pages that need OCR. A rich text layer on another page does not clear this list."""
+
+    if not enabled:
+        return []
+    required = []
+    for number in range(1, page_count + 1):
+        if counts.get(number, 0) < _TEXT_LAYER_MIN or number in image_pages:
+            required.append(number)
+    return required
+
+
+def group_page_runs(page_count: int, ocr_pages: set[int]) -> list[tuple[bool, int, int]]:
+    """Group consecutive pages that share the same OCR flag."""
+
+    if page_count < 1:
+        return []
+    runs: list[tuple[bool, int, int]] = []
+    start = 1
+    current = 1 in ocr_pages
+    for number in range(2, page_count + 1):
+        flag = number in ocr_pages
+        if flag != current:
+            runs.append((current, start, number - 1))
+            start = number
+            current = flag
+    runs.append((current, start, page_count))
+    return runs
+
+
+def page_text_counts(path: Path, page_count: int) -> dict[int, int]:
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(str(path))
+    counts: dict[int, int] = {}
+    try:
+        for number in range(1, page_count + 1):
+            page = pdf[number - 1]
+            text_page = page.get_textpage()
+            try:
+                text = text_page.get_text_bounded() or ""
+            finally:
+                text_page.close()
+                page.close()
+            counts[number] = sum(character.isalnum() for character in text)
+    finally:
+        pdf.close()
+    return counts
+
+
+def pages_with_large_images(path: Path, page_count: int, *, min_ratio: float = _LARGE_IMAGE_RATIO) -> list[int]:
+    """Pages whose largest image covers a real region, not a small logo."""
+
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(str(path))
+    found: list[int] = []
+    try:
+        for number in range(1, page_count + 1):
+            page = pdf[number - 1]
+            try:
+                area = float(page.get_width()) * float(page.get_height())
+                if area <= 0:
+                    continue
+                for obj in page.get_objects(max_depth=2):
+                    if type(obj).__name__ != "PdfImage":
+                        continue
+                    left, bottom, right, top = obj.get_bounds()
+                    ratio = abs(right - left) * abs(top - bottom) / area
+                    if ratio >= min_ratio:
+                        found.append(number)
+                        break
+            finally:
+                page.close()
+    finally:
+        pdf.close()
+    return found
+
+
+def blank_pages(blocks: list[ParsedBlock], processed: int, failed: list[int]) -> list[int]:
+    failed_set = set(failed)
+    blank = []
+    for number in range(1, processed + 1):
+        if number in failed_set:
+            continue
+        page_blocks = [block for block in blocks if block.page == number]
+        if _alphanumeric(page_blocks) == 0:
+            blank.append(number)
+    return blank
+
+
+def supplement_missing_layout(path: Path, blocks: list[ParsedBlock], page_count: int, warnings: list[str]) -> None:
+    """Recover text-layer lines Docling dropped.
+
+    A grid is added only when character positions line up into columns and
+    those cells are missing from the parser output. Otherwise the missing
+    lines are kept as text. Neither path invents a TableFormer grid.
+    """
+
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(str(path))
+    try:
+        for number in range(1, page_count + 1):
+            page = pdf[number - 1]
+            text_page = page.get_textpage()
+            try:
+                raw = text_page.get_text_bounded() or ""
+                missing = _missing_lines(raw, _page_blob(blocks, number))
+                has_table = any(block.kind == "table" and block.page == number for block in blocks)
+                if missing:
+                    grid = _position_grid(text_page, missing)
+                elif not has_table:
+                    # Docling sometimes emits each cell as its own text line and no grid.
+                    grid = _aligned_grid(text_page)
+                else:
+                    grid = None
+                if grid is None:
+                    if not missing:
+                        continue
+            finally:
+                text_page.close()
+                page.close()
+            if grid is not None:
+                columns, rows = grid
+                if not has_table:
+                    _drop_covered_text(blocks, number, columns, rows)
+                blocks.append(
+                    ParsedBlock(
+                        "table",
+                        "Recovered text-position table",
+                        page=number,
+                        table_columns=columns,
+                        table_rows=rows,
+                        table_markdown=markdown_table(columns, rows),
+                    )
+                )
+                warnings.append(
+                    f"Page {number}: Docling missed a grid that is still in the text layer. "
+                    "A text-position grid was added. It is not a TableFormer result, and merged cells are not detected."
+                )
+                grid_tokens = set()
+                for cell in [*columns, *[item for row in rows for item in row]]:
+                    grid_tokens.update(_layout_tokens(cell))
+                leftover = [line for line in missing if not _line_covered(line, grid_tokens)]
+                if leftover:
+                    blocks.append(ParsedBlock("text", "\n".join(leftover), page=number))
+                    warnings.append(
+                        f"Page {number}: incomplete extraction. Some text-layer lines were recovered as text, "
+                        "not as a verified table grid."
+                    )
+                continue
+            blocks.append(ParsedBlock("text", "\n".join(missing), page=number))
+            warnings.append(
+                f"Page {number}: incomplete extraction. Layout missed text that is still in the PDF text layer. "
+                "Recovered as text, not as a verified table grid."
+            )
+    finally:
+        pdf.close()
+
+
+def _page_blob(blocks: list[ParsedBlock], page: int) -> str:
+    parts = []
+    for block in blocks:
+        if block.page != page:
+            continue
+        parts.append(block.text)
+        for row in block.table_rows or []:
+            parts.extend(row)
+        if block.table_columns:
+            parts.extend(block.table_columns)
+    return "\n".join(parts)
+
+
+def _missing_lines(raw: str, blob: str) -> list[str]:
+    blob_tokens = set(_layout_tokens(blob))
+    missing = []
+    for line in raw.splitlines():
+        cleaned = " ".join(line.split())
+        if not cleaned or cleaned.isdigit():
+            continue
+        tokens = [token for token in _layout_tokens(cleaned) if len(token) >= 2 or any(ch.isdigit() for ch in token)]
+        if not tokens:
+            continue
+        found = sum(1 for token in tokens if token in blob_tokens)
+        if found / len(tokens) < 0.6:
+            missing.append(cleaned)
+    return missing
+
+
+def _layout_tokens(text: str) -> list[str]:
+    import re
+
+    return re.findall(r"[a-z0-9]+(?:\.[0-9]+)?", text.lower())
+
+
+def _aligned_grid(text_page) -> tuple[list[str], list[list[str]]] | None:
+    """A column-aligned run. Used when Docling returned no table on the page."""
+
+    found = _best_grid(text_page)
+    if found is None:
+        return None
+    columns, rows = found
+    blob = " ".join([*columns, *[cell for row in rows for cell in row]])
+    if not any(character.isdigit() for character in blob):
+        return None
+    return columns, rows
+
+
+def _position_grid(text_page, missing_lines: list[str]) -> tuple[list[str], list[list[str]]] | None:
+    missing_tokens = set()
+    for line in missing_lines:
+        missing_tokens.update(token for token in _layout_tokens(line) if len(token) >= 2)
+    found = _best_grid(text_page)
+    if found is None:
+        return None
+    columns, rows = found
+    grid_tokens = set()
+    for row in [columns, *rows]:
+        for cell in row:
+            grid_tokens.update(token for token in _layout_tokens(cell) if len(token) >= 2)
+    # The grid has to explain the missing cells. It does not have to explain
+    # the rest of the page, or a small table next to a paragraph never qualifies.
+    if not missing_tokens or not grid_tokens:
+        return None
+    if len(grid_tokens & missing_tokens) / len(grid_tokens) < 0.5:
+        return None
+    return columns, rows
+
+
+def _best_grid(text_page) -> tuple[list[str], list[list[str]]] | None:
+    lines = _visual_lines(text_page)
+    if len(lines) < 2:
+        return None
+    best: list[list[tuple[str, float]]] | None = None
+    index = 0
+    while index < len(lines):
+        cells = _line_cells(lines[index])
+        if len(cells) < 2:
+            index += 1
+            continue
+        run = [cells]
+        nxt = index + 1
+        while nxt < len(lines):
+            candidate = _line_cells(lines[nxt])
+            if len(candidate) != len(cells) or not _columns_align(cells, candidate):
+                break
+            run.append(candidate)
+            nxt += 1
+        if len(run) >= 2 and (best is None or len(run) > len(best)):
+            best = run
+        index = max(nxt, index + 1)
+    if not best:
+        return None
+    columns = [cell[0] for cell in best[0]]
+    rows = [[cell[0] for cell in line] for line in best[1:]]
+    return columns, rows
+
+
+def _drop_covered_text(blocks: list[ParsedBlock], page: int, columns: list[str], rows: list[list[str]]) -> None:
+    grid_tokens = set()
+    for cell in [*columns, *[item for row in rows for item in row]]:
+        grid_tokens.update(token for token in _layout_tokens(cell) if len(token) >= 2)
+    kept = []
+    for block in blocks:
+        if block.page == page and block.kind in {"text", "list"} and _line_covered(block.text, grid_tokens):
+            continue
+        kept.append(block)
+    blocks[:] = kept
+
+
+def _line_covered(line: str, grid_tokens: set[str]) -> bool:
+    tokens = [token for token in _layout_tokens(line) if len(token) >= 2]
+    if not tokens:
+        return False
+    return sum(1 for token in tokens if token in grid_tokens) / len(tokens) >= 0.6
+
+
+def _visual_lines(text_page) -> list[list[tuple[str, float, float, float]]]:
+    count = text_page.count_chars()
+    chars = []
+    for index in range(count):
+        character = text_page.get_text_range(index, 1)
+        if not character or character in "\n\r\x00":
+            continue
+        left, bottom, right, _top = text_page.get_charbox(index)
+        chars.append((character, float(left), float(bottom), float(right)))
+    if not chars:
+        return []
+    chars.sort(key=lambda item: (-round(item[2], 1), item[1]))
+    lines: list[list[tuple[str, float, float, float]]] = []
+    current = [chars[0]]
+    for item in chars[1:]:
+        if abs(item[2] - current[0][2]) <= 3.5:
+            current.append(item)
+        else:
+            lines.append(sorted(current, key=lambda char: char[1]))
+            current = [item]
+    lines.append(sorted(current, key=lambda char: char[1]))
+    return lines
+
+
+def _line_cells(line: list[tuple[str, float, float, float]]) -> list[tuple[str, float]]:
+    cells: list[tuple[str, float]] = []
+    buffer = line[0][0]
+    start = line[0][1]
+    previous_right = line[0][3]
+    for character, left, _bottom, right in line[1:]:
+        if left - previous_right > 12:
+            text = " ".join(buffer.split())
+            if text:
+                cells.append((text, start))
+            buffer = character
+            start = left
+        else:
+            buffer += character
+        previous_right = right
+    text = " ".join(buffer.split())
+    if text:
+        cells.append((text, start))
+    return cells
+
+
+def _columns_align(left: list[tuple[str, float]], right: list[tuple[str, float]]) -> bool:
+    return all(abs(a[1] - b[1]) <= 18 for a, b in zip(left, right))
+
+
+def _format_pages(numbers: list[int]) -> str:
+    return ", ".join(str(number) for number in numbers)
+
+
 def text_layer_is_rich(path: Path, page_count: int) -> bool:
     """True when sampled pages already contain a real text layer."""
 
@@ -461,6 +877,19 @@ def _partial_warning(result) -> str:
     if "PARTIAL" in status.upper():
         return "Docling reported a partial conversion. Some pages may be missing."
     return ""
+
+
+def _conversion_notes(result) -> list[str]:
+    """Surface a partial Docling result even when convert() did not raise."""
+
+    notes = []
+    partial = _partial_warning(result)
+    if partial:
+        notes.append(partial)
+    errors = getattr(result, "errors", None) or []
+    for err in list(errors)[:8]:
+        notes.append(f"Docling reported: {err}")
+    return notes
 
 
 def _alphanumeric(blocks: list[ParsedBlock]) -> int:

@@ -85,7 +85,9 @@ def test_extract_uses_parser_tables_and_checks_quotes():
     fee = result.fields[0]
     assert fee["citation_ids"] == [table.chunk_id]
     assert fee["quote_verified"] is True
-    assert fee["grounded"] is True
+    # The quote "Document review" does not contain 450, so the value is not accepted.
+    assert fee["support_status"] == "unsupported"
+    assert fee["grounded"] is False
     invented = result.fields[1]
     assert invented["citation_ids"] == []
     assert invented["grounded"] is False

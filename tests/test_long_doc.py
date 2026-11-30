@@ -1,4 +1,4 @@
-from diw.generation import GroundedGenerator, chunk_digest, pack_digests
+from diw.generation import GenerationError, GroundedGenerator, chunk_digest, pack_digests
 from diw.parsing import align_pages, sample_pages
 from diw.retrieval import HashEmbedder, HybridRetriever, build_bm25
 from diw.types import Chunk, ParsedBlock
@@ -71,6 +71,7 @@ def test_summary_digest_includes_the_last_page_and_splits_batches():
     assert any("BL-7741" in prompt for prompt in llm.prompts)
     assert any(citation.chunk_id == "c060" for citation in result.citations)
     assert "pages 1–60" in result.warnings[0]
+    assert any("c001" in warning and "60 chunks" in warning for warning in result.warnings)
 
 
 def test_page_batch_numbers_are_shifted_back_onto_the_pdf():
@@ -95,6 +96,7 @@ def test_workflow_rejects_a_quote_that_is_not_in_the_chunk():
                 "quote": "torqued to 18.6 Nm",
                 "quote_verified": True,
                 "grounded": True,
+                "support_status": "supported",
             },
             {
                 "name": "colour",
@@ -117,3 +119,45 @@ def test_workflow_rejects_a_quote_that_is_not_in_the_chunk():
         "No support.",
     )
     assert empty["decision"] == "fail"
+
+
+def test_a_unique_fact_on_page_100_is_retrieved():
+    chunks = [_chunk(page, f"Site visit {page}. Filter pressure normal.") for page in range(1, 101)]
+    chunks[-1] = _chunk(100, "Closure code ZZ-1009 confirms the final inspection.")
+    embedder = HashEmbedder()
+    embeddings = embedder.embed_documents([chunk.embed_text for chunk in chunks])
+    hits = HybridRetriever(k=8, candidates=40).search(
+        "What is closure code ZZ-1009?",
+        chunks,
+        embeddings,
+        embedder,
+        build_bm25(chunks),
+        None,
+    )
+    assert hits[0].chunk.page_start == 100
+    assert "ZZ-1009" in hits[0].chunk.text
+
+
+def test_an_interrupted_digest_is_not_a_successful_summary():
+    chunks = [_chunk(page, f"Reading {page} stays nominal.") for page in range(1, 61)]
+
+    class Boom:
+        last_model = "fake"
+
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls >= 2:
+                raise GenerationError("stopped")
+            return "First batch only [c001]."
+
+    try:
+        GroundedGenerator(Boom(), context_chars=2500).summarise(chunks, filename="log.pdf")
+    except GenerationError as exc:
+        message = str(exc)
+    else:
+        raise AssertionError("summarise returned a result after a failed batch")
+    assert "not a successful full-document summary" in message
+    assert "batch 2 of" in message

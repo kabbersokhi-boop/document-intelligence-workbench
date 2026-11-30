@@ -233,8 +233,26 @@ def build_llm(settings):
             model=settings.xai_model,
             provider="SpaceXAI",
         )
+    if settings.llm_provider == "cursor_composer":
+        # Imported here so this module and the adapter do not import each other at load time.
+        from diw.cursor_composer import CursorComposerLLM
+
+        return CursorComposerLLM(
+            api_key=settings.cursor_api_key,
+            agent_id=settings.cursor_agent_id,
+            environment_id=settings.cursor_environment_id,
+            base_url=settings.cursor_api_base,
+            model_id=settings.cursor_model_id,
+            timeout=settings.cursor_timeout,
+            max_runs=settings.cursor_max_runs,
+            mcp_reviewed=settings.cursor_mcp_reviewed,
+            inheritance_reviewed=settings.cursor_inheritance_reviewed,
+            ledger_path=settings.data_dir / "cursor_composer_ledger.json",
+        )
     if settings.llm_provider != "groq":
-        raise GenerationError(f"Unknown DIW_LLM_PROVIDER '{settings.llm_provider}'. Use groq or xai.")
+        raise GenerationError(
+            f"Unknown DIW_LLM_PROVIDER '{settings.llm_provider}'. Use groq, xai, or cursor_composer."
+        )
     return GroqChatLLM(
         settings.groq_api_key,
         settings.groq_model,
@@ -371,16 +389,47 @@ class GroundedGenerator:
         batches = pack_digests(chunks, self.context_chars)
         first_page = min(chunk.page_start for chunk in chunks)
         last_page = max(chunk.page_end for chunk in chunks)
+        ids = [chunk.chunk_id for chunk in chunks]
+        if len(ids) <= 8:
+            covered = "Summary chunks: " + ", ".join(ids) + "."
+        else:
+            covered = f"Summary chunks: {ids[0]}–{ids[-1]} ({len(ids)} chunks)."
         warnings = [
-            f"Summary digest covers all {len(chunks)} chunks, pages {first_page}–{last_page}."
+            f"Summary digest covers all {len(chunks)} chunks, pages {first_page}–{last_page}.",
+            covered,
         ]
+        trimmed = [
+            chunk.chunk_id
+            for chunk in chunks
+            if chunk.kind == "table" and chunk.table_rows and len(chunk.table_rows) > 12
+        ]
+        if trimmed:
+            shown = ", ".join(trimmed[:8])
+            warnings.append(
+                f"Table digests omit middle rows for {len(trimmed)} table chunk(s): {shown}. "
+                "Those rows stay in the index and are not in the summary prompt."
+            )
         if len(batches) == 1:
             result = self._summarise_digests(batches[0], filename=filename, focus=focus)
         else:
-            partials = [
-                self._summarise_digests(batch, filename=filename, focus=focus).summary for batch in batches
-            ]
-            result = self._reduce_summaries(partials, chunks, filename=filename, focus=focus)
+            partials: list[str] = []
+            for index, batch in enumerate(batches, start=1):
+                try:
+                    partials.append(self._summarise_digests(batch, filename=filename, focus=focus).summary)
+                except GenerationError as exc:
+                    raise GenerationError(
+                        f"Summary incomplete: digest batch {index} of {len(batches)} failed. "
+                        f"{index - 1} batch summaries were produced and discarded. "
+                        f"This is not a successful full-document summary. {exc}"
+                    ) from exc
+            try:
+                result = self._reduce_summaries(partials, chunks, filename=filename, focus=focus)
+            except GenerationError as exc:
+                raise GenerationError(
+                    f"Summary incomplete: combining {len(batches)} digest batches failed. "
+                    "This is not a successful full-document summary. "
+                    f"{exc}"
+                ) from exc
             warnings.append(f"Long document: {len(batches)} digest batches were combined. No chunk was dropped.")
         result.warnings = warnings + result.warnings
         result.chunks_total = len(chunks)
@@ -750,6 +799,63 @@ def tables_from_chunks(chunks: list[Chunk]) -> list[dict]:
     return tables
 
 
+_VALUE_NUMBER = re.compile(r"\d+(?:\.\d+)?%?")
+_VALUE_UNITS = ("mm", "kg", "nm", "usd", "eur", "gbp", "hours", "hour", "days", "day", "minutes", "minute", "%")
+_VALUE_STOP = {
+    "this", "that", "with", "from", "have", "were", "been", "into", "only", "when",
+    "each", "their", "about", "after", "before", "which", "where", "than", "then",
+}
+
+
+def value_support(name: str, value: str, quote: str) -> tuple[str, str]:
+    """Decide whether a quote actually supports the extracted value.
+
+    Numbers and units are checked literally against the quote, not against the
+    rest of the chunk. A citation can be real and the quote can be real while
+    the value is still wrong. Wording that is not a number or a unit is not
+    treated as a verified fact.
+    """
+
+    if not quote.strip():
+        return "missing_quote", "The field has no evidence quote."
+    quote_folded = quote.casefold()
+    for number in _VALUE_NUMBER.findall(value):
+        plain = number[:-1] if number.endswith("%") else number
+        if number not in quote and plain not in quote:
+            return "unsupported", f"The quote does not contain the value {number}."
+    for unit in _VALUE_UNITS:
+        if re.search(rf"(?<![a-z]){re.escape(unit)}(?![a-z])", value.casefold()) and not re.search(
+            rf"(?<![a-z]){re.escape(unit)}(?![a-z])", quote_folded
+        ):
+            return "unsupported", f"The quote does not contain the unit {unit}."
+    if _table_row_conflict(name, value, quote):
+        return "unsupported", "The value sits on a different table row from the field name."
+    tokens = [
+        token
+        for token in re.findall(r"[a-z0-9]{4,}", value.casefold())
+        if token not in _VALUE_STOP and not token.isdigit()
+    ]
+    missing = [token for token in tokens if token not in quote_folded]
+    if missing:
+        return "unverified_interpretation", "The quote does not state this interpretation."
+    return "supported", ""
+
+
+def _table_row_conflict(name: str, value: str, quote: str) -> bool:
+    numbers = _VALUE_NUMBER.findall(value)
+    name_tokens = re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+|[a-z]{4,}", name.casefold())
+    lines = [line for line in quote.splitlines() if line.strip()]
+    if len(lines) < 2 or not numbers or not name_tokens:
+        return False
+    number_lines = {index for index, line in enumerate(lines) if any(number in line for number in numbers)}
+    name_lines = {
+        index
+        for index, line in enumerate(lines)
+        if any(token in line.casefold() for token in name_tokens)
+    }
+    return bool(number_lines and name_lines and number_lines.isdisjoint(name_lines))
+
+
 def _clean_fields(raw_fields, by_id: dict[str, Chunk]) -> tuple[list[dict], list[str]]:
     warnings = []
     if raw_fields is None:
@@ -776,11 +882,16 @@ def _clean_fields(raw_fields, by_id: dict[str, Chunk]) -> tuple[list[dict], list
         verified = False
         if quote and kept:
             verified = any(quote_in_text(quote, by_id[cid].text) for cid in kept)
-        grounded = bool(kept) and (verified or not quote)
+        status, reason = value_support(name, value, quote)
+        grounded = bool(kept) and verified and status == "supported"
         if not kept:
             warnings.append(f"Field '{name}' had no citation in the source set and is marked ungrounded.")
-        elif quote and not verified:
+        elif not quote:
+            warnings.append(f"Field '{name}' has no evidence quote, so the value was not accepted.")
+        elif not verified:
             warnings.append(f"Field '{name}' quote was not found in the cited chunk.")
+        elif status != "supported":
+            warnings.append(f"Field '{name}' was not accepted: {reason}")
         cleaned.append(
             {
                 "name": name,
@@ -789,6 +900,8 @@ def _clean_fields(raw_fields, by_id: dict[str, Chunk]) -> tuple[list[dict], list
                 "quote": quote,
                 "quote_verified": verified,
                 "grounded": grounded,
+                "support_status": status,
+                "support_reason": reason,
             }
         )
     return cleaned, warnings

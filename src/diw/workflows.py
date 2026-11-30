@@ -37,34 +37,48 @@ def instruction_for(classification: str) -> str:
     return INSTRUCTIONS.get(classification, INSTRUCTIONS["other"])
 
 
-def decide_fields(fields: list[dict], summary: str) -> dict:
-    """Accept a field only when its citation is real and its quote is in that chunk.
+def decide_fields(fields: list[dict], summary: str, *, required: list[str] | None = None) -> dict:
+    """Accept a field only when the quote supports the value.
 
-    `pass` means every field was accepted. `review` means the summary or some
-    fields survived and at least one field was rejected. `fail` means nothing
-    grounded remains.
+    A citation and a matching quote are not enough when the number, the unit,
+    or the table row is wrong. An interpretation that is not a checked number
+    or unit goes to review. `pass` requires every field to be supported and
+    every required name to be present.
     """
 
     accepted: list[dict] = []
     rejected: list[dict] = []
+    held: list[dict] = []
     for field in fields:
         quote = str(field.get("quote") or "").strip()
         grounded = bool(field.get("grounded"))
         verified = bool(field.get("quote_verified"))
-        if grounded and (verified or not quote):
+        status = field.get("support_status")
+        if grounded and verified and status == "supported":
             accepted.append(field)
             continue
-        if quote and not verified:
-            reason = "The quote was not found in the cited chunk."
-        elif not field.get("citation_ids"):
+        if status == "unverified_interpretation" and verified and field.get("citation_ids"):
+            held.append({**field, "reason": field.get("support_reason") or "The value is an interpretation that was not verified."})
+            continue
+        if not field.get("citation_ids"):
             reason = "The field had no citation in the retrieved chunks."
+        elif status == "unsupported":
+            reason = str(field.get("support_reason") or "The quote does not support the extracted value.")
+        elif status == "missing_quote" or not quote:
+            reason = "The field has no evidence quote."
+        elif quote and not verified:
+            reason = "The quote was not found in the cited chunk."
         else:
             reason = "The field was not grounded in a retrieved chunk."
         rejected.append({**field, "reason": reason})
     cited_summary = "[" in summary and "]" in summary
-    if accepted and not rejected:
+    missing_required = []
+    if required:
+        accepted_names = " ".join(str(field.get("name") or "").casefold() for field in accepted)
+        missing_required = [name for name in required if name.casefold() not in accepted_names]
+    if accepted and not rejected and not held and not missing_required:
         decision = "pass"
-    elif accepted or cited_summary:
+    elif accepted or held or cited_summary or missing_required:
         decision = "review"
     else:
         decision = "fail"
@@ -75,9 +89,13 @@ def decide_fields(fields: list[dict], summary: str) -> dict:
         )
     else:
         notes.append(f"Workflow {decision}: {len(accepted)} field{'s' if len(accepted) != 1 else ''} accepted.")
+    if held:
+        notes.append(f"{len(held)} field(s) need review because the wording was not verified.")
+    if missing_required:
+        notes.append("Missing required fields: " + ", ".join(missing_required) + ".")
     return {
         "decision": decision,
         "accepted_fields": accepted,
-        "rejected_fields": rejected,
+        "rejected_fields": rejected + held,
         "notes": notes,
     }

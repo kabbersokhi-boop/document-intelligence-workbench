@@ -125,7 +125,7 @@ On the Helios library, ask from **Library** mode:
 
 For extract mode, use the "Key fields" preset. The fee table under the answer should show three rows, and field quotes should be marked verified.
 
-`scripts/eval_long.py` does not call Groq. On the local run it indexed all 100 log pages (102 chunks), retrieved bearing lot BL-7741 from page 97, retrieved seal kit SK-12 at 44.20 from page 40, and OCR-read 0.18 mm and stamp KX-9918 from the noisy field sheet.
+`scripts/eval_long.py` does not call Groq. Before the per-page OCR change, one local run indexed all 100 log pages (102 chunks), retrieved bearing lot BL-7741 from page 97, retrieved seal kit SK-12 at 44.20 from page 40, and OCR-read 0.18 mm and stamp KX-9918 from the noisy field sheet. That 100-page run has not been repeated on this branch. `samples/regression/last_run.json` is the Docling run for the small fixtures.
 
 ## Model id
 
@@ -133,13 +133,14 @@ For extract mode, use the "Key fields" preset. The fee table under the answer sh
 
 ## Production controls in this repo
 
-- Uploads default to 120 pages and 100 MB. A file with a text layer skips OCR. Longer files are parsed in batches of 10 text pages or 4 OCR pages, and a failed batch is retried one page at a time.
-- Search widens the candidate pool as the chunk count grows, so a rare fact on a late page stays reachable.
-- A summary digest includes every chunk. Long files are reduced in batches, and the warning names the page range that was covered.
-- **Run class workflow** accepts a field only when its citation is real and its quote is in that chunk. The saved `workflow.json` records `pass`, `review`, or `fail`.
+- Uploads default to 120 pages and 100 MB. OCR is decided per page. A text layer on one page does not turn OCR off for a scanned page. A page with digital text and a large image is still OCR'd. Longer runs are parsed in batches of 10 text pages or 4 OCR pages. A failed batch is retried one page at a time. A partial Docling conversion is kept and named in the warnings. Coverage counts total, processed, failed, blank, and OCR-required pages separately.
+- If Docling drops a text-layer table, a text-position grid is added and labelled as not a TableFormer result. When that grid cannot be formed, the missing lines are kept as text with an incomplete-extraction warning. The input file is not rewritten to hide the miss.
+- Search widens the candidate pool as the chunk count grows, so a rare fact on a late page stays reachable. A follow-up that uses a pronoun is expanded with the previous user question before retrieval. The generator still sees the current wording.
+- A summary digest includes every chunk, and the warning names those chunk ids. A table digest can omit middle rows, and that omission is stated. If a later digest batch fails, the summary is an error, not a successful full-document summary.
+- **Run class workflow** accepts a field only when its citation is real, its quote is in that chunk, and the quote contains the value's numbers and units. A wrong table row is rejected. An interpretation that is not a checked number or unit goes to review. The saved `workflow.json` records `pass`, `review`, or `fail`.
 - Groq calls time out (`DIW_GROQ_TIMEOUT`, default 60s), do not use the SDK's hidden retries, and retry only rate limits and 5xx. A rate limit waits for the server's own "try again" hint. A 401 becomes "Groq rejected the API key" with the key redacted.
 - Prompts and error strings are scrubbed for `gsk_…`, bearer tokens, and the configured key before they leave the process.
-- Questions and extract instructions are capped at 4000 characters. Uploads are capped at 30 MB and 30 pages.
+- Questions and extract instructions are capped at 4000 characters. Uploads are capped at 100 MB and 120 pages.
 - Index writes are atomic. Document ids are hex only, so a path cannot escape `data/index`.
 - An answer with no citation is rewritten once against the same retrieved chunks.
 - Set `DIW_APP_PASSWORD` before binding the app to anything other than localhost. The check uses `hmac.compare_digest`.

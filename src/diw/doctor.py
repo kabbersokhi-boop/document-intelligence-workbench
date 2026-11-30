@@ -18,6 +18,9 @@ from diw.retrieval import HybridRetriever
 def main() -> int:
     settings = load_settings()
     print(f"provider: {settings.llm_provider}")
+    configured = bool(settings.cursor_api_key and settings.cursor_agent_id and settings.cursor_environment_id)
+    print(f"cursor composer configured: {configured}")
+    print(f"cursor inheritance reviewed: {settings.cursor_inheritance_reviewed}")
     print(f"groq model: {settings.groq_model}")
     print(f"groq fallbacks: {', '.join(settings.groq_fallbacks)}")
     print(f"groq key set: {bool(settings.groq_api_key)}")

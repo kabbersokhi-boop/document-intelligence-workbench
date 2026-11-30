@@ -23,6 +23,7 @@ from diw.retrieval import CrossEncoderReranker, HybridRetriever, SentenceTransfo
 from diw.store import DocumentIndex, Workspace
 from diw.textutil import tokenize
 from diw.types import Chunk, DocumentRecord, ParsedBlock
+from diw.followup import expand_followup
 from diw.workflows import decide_fields, instruction_for
 
 
@@ -222,20 +223,26 @@ class Workbench:
 
     def ask(self, doc_id: str, question: str, history: list[dict] | None = None, *, use_rerank: bool = True):
         index = self.get(doc_id)
-        hits = self.search(doc_id, question, use_rerank=use_rerank)
+        retrieval_question = expand_followup(question, history)
+        hits = self.search(doc_id, retrieval_question, use_rerank=use_rerank)
         result = self.generator().answer(
             question,
             hits,
             filename=index.record.filename,
             history=history,
         )
+        if retrieval_question != question:
+            result.warnings.append(
+                "Retrieval expanded this follow-up with the previous question. The answer still uses the current wording."
+            )
         reason = getattr(self.reranker, "disabled_reason", "") if use_rerank else ""
         if reason:
             result.warnings.append(f"Reranking was skipped ({reason}). Results are still fused BM25 and dense ranks.")
         return result
 
     def ask_library(self, question: str, history: list[dict] | None = None, *, use_rerank: bool = True):
-        hits = self.search_library(question, use_rerank=use_rerank)
+        retrieval_question = expand_followup(question, history)
+        hits = self.search_library(retrieval_question, use_rerank=use_rerank)
         names = sorted({hit.filename for hit in hits if hit.filename})
         result = self.generator().answer(
             question,
@@ -244,6 +251,10 @@ class Workbench:
             history=history,
             library=True,
         )
+        if retrieval_question != question:
+            result.warnings.append(
+                "Retrieval expanded this follow-up with the previous question. The answer still uses the current wording."
+            )
         reason = getattr(self.reranker, "disabled_reason", "") if use_rerank else ""
         if reason:
             result.warnings.append(f"Reranking was skipped ({reason}). Results are still fused BM25 and dense ranks.")

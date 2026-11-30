@@ -1,0 +1,174 @@
+[
+  {
+    "id": "seal_kit_onerow",
+    "status": "docling_table",
+    "page_count": 1,
+    "pages_processed": 1,
+    "pages_failed": [],
+    "pages_blank": [],
+    "pages_ocr": [],
+    "figures_skipped": 0,
+    "notes": [
+      "tables=1 cell_rows=['Seal kit SK-12 | 2 | 44.20']",
+      "Coverage: total=1 processed=1 failed=0 blank=0 ocr_required=0."
+    ],
+    "warnings": [
+      "Coverage: total=1 processed=1 failed=0 blank=0 ocr_required=0."
+    ]
+  },
+  {
+    "id": "seal_kit_plain",
+    "status": "secondary_grid",
+    "page_count": 1,
+    "pages_processed": 1,
+    "pages_failed": [],
+    "pages_blank": [],
+    "pages_ocr": [],
+    "figures_skipped": 0,
+    "notes": [
+      "tables=1 cell_rows=['Seal kit SK-12 | 2 | 44.20']",
+      "Page 1: Docling missed a grid that is still in the text layer. A text-position grid was added. It is not a TableFormer result, and merged cells are not detected.",
+      "Coverage: total=1 processed=1 failed=0 blank=0 ocr_required=0."
+    ],
+    "warnings": [
+      "Page 1: Docling missed a grid that is still in the text layer. A text-position grid was added. It is not a TableFormer result, and merged cells are not detected.",
+      "Coverage: total=1 processed=1 failed=0 blank=0 ocr_required=0."
+    ]
+  },
+  {
+    "id": "merged_cells",
+    "status": "recorded",
+    "page_count": 1,
+    "pages_processed": 1,
+    "pages_failed": [],
+    "pages_blank": [],
+    "pages_ocr": [],
+    "figures_skipped": 0,
+    "notes": [
+      "tables=1",
+      "needle_present=True",
+      "grid=SK-12 | MERGE-SPAN-44",
+      "Coverage: total=1 processed=1 failed=0 blank=0 ocr_required=0."
+    ],
+    "warnings": [
+      "Coverage: total=1 processed=1 failed=0 blank=0 ocr_required=0."
+    ]
+  },
+  {
+    "id": "multipage_table",
+    "status": "recorded",
+    "page_count": 2,
+    "pages_processed": 2,
+    "pages_failed": [],
+    "pages_blank": [],
+    "pages_ocr": [],
+    "figures_skipped": 0,
+    "notes": [
+      "head_pages=[1]",
+      "tail_pages=[2]",
+      "Coverage: total=2 processed=2 failed=0 blank=0 ocr_required=0."
+    ],
+    "warnings": [
+      "Coverage: total=2 processed=2 failed=0 blank=0 ocr_required=0."
+    ]
+  },
+  {
+    "id": "batched_pages",
+    "status": "ok",
+    "page_count": 16,
+    "pages_processed": 16,
+    "pages_failed": [],
+    "pages_blank": [],
+    "pages_ocr": [],
+    "figures_skipped": 0,
+    "notes": [
+      "page1=True",
+      "page16=True",
+      "boxed_pages=[1, 2, 3, 4, 5, 6, 7, 8]"
+    ],
+    "warnings": [
+      "Pages 1\u201316: parsing in batches of 10 pages.",
+      "Coverage: total=16 processed=16 failed=0 blank=0 ocr_required=0."
+    ]
+  },
+  {
+    "id": "final_page_fact",
+    "status": "ok",
+    "page_count": 4,
+    "pages_processed": 4,
+    "pages_failed": [],
+    "pages_blank": [],
+    "pages_ocr": [],
+    "figures_skipped": 0,
+    "notes": [
+      "zz_pages=[4]",
+      "page_count=4"
+    ],
+    "warnings": [
+      "Coverage: total=4 processed=4 failed=0 blank=0 ocr_required=0."
+    ]
+  },
+  {
+    "id": "digital_only",
+    "status": "ok",
+    "page_count": 1,
+    "pages_processed": 1,
+    "pages_failed": [],
+    "pages_blank": [],
+    "pages_ocr": [],
+    "figures_skipped": 0,
+    "notes": [
+      "needle=True",
+      "ocr=[]"
+    ],
+    "warnings": [
+      "Coverage: total=1 processed=1 failed=0 blank=0 ocr_required=0."
+    ]
+  },
+  {
+    "id": "mixed_digital_scan",
+    "status": "ok",
+    "page_count": 2,
+    "pages_processed": 2,
+    "pages_failed": [],
+    "pages_blank": [],
+    "pages_ocr": [
+      2
+    ],
+    "figures_skipped": 0,
+    "notes": [
+      "digital_page1=True",
+      "scan_page2=True",
+      "ocr=[2]"
+    ],
+    "warnings": [
+      "Coverage: total=2 processed=2 failed=0 blank=0 ocr_required=1.",
+      "OCR-required pages: 2."
+    ]
+  },
+  {
+    "id": "digital_plus_scan_region",
+    "status": "ok",
+    "page_count": 1,
+    "pages_processed": 1,
+    "pages_failed": [],
+    "pages_blank": [],
+    "pages_ocr": [
+      1
+    ],
+    "figures_skipped": 0,
+    "notes": [
+      "digital_text=True",
+      "image_needle=True",
+      "ocr=[1]",
+      "These pages have a text layer and a large image, so full-page OCR still runs on them: 1.",
+      "Coverage: total=1 processed=1 failed=0 blank=0 ocr_required=1.",
+      "OCR-required pages: 1."
+    ],
+    "warnings": [
+      "These pages have a text layer and a large image, so full-page OCR still runs on them: 1.",
+      "Coverage: total=1 processed=1 failed=0 blank=0 ocr_required=1.",
+      "OCR-required pages: 1."
+    ]
+  }
+]
