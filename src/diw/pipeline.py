@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from contextlib import contextmanager, nullcontext
+import re
+import shutil
+from contextlib import contextmanager, nullcontext, suppress
 from secrets import token_bytes
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -21,19 +23,23 @@ import numpy as np
 from diw.chunking import chunk_blocks
 from diw.classify import classify_blocks
 from diw.config import Settings, load_settings
+from diw.evidence import compare_requested, focus_row, identifiers, query_terms, question_parts, relationship_evidence, requested_pages
 from diw.generation import GenerationError, GroundedGenerator, build_llm
-from diw.parsing import DoclingParser, DocumentParseError, ParseResult
+from diw.parsing import DoclingParser, DocumentParseError, IngestionCancelled, ParseResult, available_memory_kib
 from diw.preview import PDFIUM_LOCK
-from diw.retrieval import CrossEncoderReranker, HybridRetriever, SentenceTransformerEmbedder, fuse_keyed
+from diw.retrieval import CrossEncoderReranker, SentenceTransformerEmbedder, fuse_keyed
 from diw.store import DocumentIndex, Workspace
 from diw.textutil import tokenize
-from diw.types import Chunk, DocumentRecord, ParsedBlock
+from diw.types import Chunk, DocumentRecord, Hit, ParsedBlock
 from diw.followup import expand_followup
 from diw.workflows import decide_fields, instruction_for
 
 
 class CloudAccessError(GenerationError):
     """An analysis was blocked locally by the document selection or authorization."""
+
+
+_MIN_AVAILABLE_KIB = 512 * 1024
 
 
 class Workbench:
@@ -50,6 +56,7 @@ class Workbench:
         self.settings.upload_dir.mkdir(parents=True, exist_ok=True)
         self.workspace = Workspace(self.settings.index_dir)
         self.parser = parser or DoclingParser(ocr=self.settings.ocr, max_pages=self.settings.max_pages)
+        self._uses_workspace_models = embedder is None
         self.embedder = embedder if embedder is not None else SentenceTransformerEmbedder(self.settings.embed_model)
         if reranker is not None:
             self.reranker = reranker
@@ -63,43 +70,96 @@ class Workbench:
         for index in self.workspace.load_all():
             self.indexes[index.record.doc_id] = index
 
-    def ingest(self, path: Path, filename: str, on_status=None, ocr: bool | None = None) -> DocumentRecord:
-        status = on_status or (lambda _message: None)
+    def ingest(self, path: Path, filename: str, on_status=None, ocr: bool | None = None, *, cancelled=None) -> DocumentRecord:
+        def status(message):
+            if cancelled is not None and cancelled():
+                raise IngestionCancelled("Indexing cancelled. You can upload the PDF again.")
+            available = available_memory_kib()
+            if available is not None and available < _MIN_AVAILABLE_KIB:
+                raise IngestionCancelled(
+                    f"Indexing stopped with only {available // 1024} MiB of system memory available. "
+                    "Close other apps and try again."
+                )
+            if on_status is not None:
+                on_status(message)
+
         path = Path(path)
-        data = path.read_bytes()
         limit = self.settings.max_upload_mb * 1024 * 1024
-        if len(data) > limit:
+        if path.stat().st_size > limit:
             raise DocumentParseError(
                 f"This file is larger than {self.settings.max_upload_mb} MB. Split it, or raise DIW_MAX_UPLOAD_MB."
             )
-        digest = hashlib.sha256(data).hexdigest()
+        hasher = hashlib.sha256()
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                hasher.update(block)
+        with self.workspace.ingest_lock():
+            with self.workspace.compute_lock():
+                return self._ingest(path, Path(filename).name, hasher.hexdigest(), ocr, status)
+
+    def _ingest(self, path: Path, filename: str, digest: str, ocr: bool | None, status) -> DocumentRecord:
+        status("Checking the PDF and its existing index")
         existing = self.workspace.find_sha(digest)
         if existing is not None:
-            status("This file is already indexed.")
-            if existing.doc_id not in self.indexes:
-                self.indexes[existing.doc_id] = self.workspace.load(existing.doc_id)
+            if existing.page_count > self.settings.max_pages:
+                raise DocumentParseError(
+                    f"This PDF has {existing.page_count} pages. The workspace limit is "
+                    f"{self.settings.max_pages} pages. Split the PDF before uploading it."
+                )
             if not self._matches_local_pdf(existing):
-                self.source_pdf(existing.doc_id).write_bytes(data)
-            return existing
+                target = self.source_pdf(existing.doc_id)
+                temporary = target.with_suffix(".pdf.tmp")
+                try:
+                    shutil.copyfile(path, temporary)
+                    temporary.replace(target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            if not existing.truncated:
+                status("This file is already indexed.")
+                if existing.doc_id not in self.indexes or self.indexes[existing.doc_id].record.truncated:
+                    self.indexes[existing.doc_id] = self.workspace.load(existing.doc_id)
+                return existing
+            status("Rebuilding the earlier partial index")
 
         parser = self.parser
         if ocr is not None and ocr != getattr(self.parser, "ocr", ocr):
             parser = DoclingParser(ocr=ocr, max_pages=self.settings.max_pages)
-        doc_id = uuid4().hex[:12]
+        doc_id = existing.doc_id if existing else uuid4().hex[:12]
         target = self.source_pdf(doc_id)
+        checkpoint = self.settings.index_dir / ".parse-checkpoint.json"
+        use_checkpoint = type(parser) is DoclingParser
+        parse_key = (digest, parser.ocr) if use_checkpoint else None
+        if self._uses_workspace_models:
+            try:
+                self.workspace.claim_model_owner()
+            except BlockingIOError as exc:
+                raise DocumentParseError("Another Workbench process owns the models for this workspace.") from exc
         try:
-            target.write_bytes(data)
-            with PDFIUM_LOCK:
-                parsed = parser.parse(target, on_status=status)
-            return self._index_parsed(
+            if existing is None:
+                shutil.copyfile(path, target)
+            parsed = _load_parsing_checkpoint(checkpoint, parse_key) if use_checkpoint else None
+            if parsed is None or parsed.page_count > self.settings.max_pages:
+                with PDFIUM_LOCK:
+                    parsed = parser.parse(target, on_status=status)
+                if use_checkpoint and parsed.page_count >= 120 and not parsed.pages_failed:
+                    with suppress(OSError):
+                        _save_parsing_checkpoint(checkpoint, parse_key, parsed)
+            else:
+                status("Resuming from the saved page extraction")
+            record = self._index_parsed(
                 parsed,
                 doc_id=doc_id,
-                filename=Path(filename).name,
+                filename=existing.filename if existing else filename,
                 digest=digest,
                 on_status=status,
             )
+            if use_checkpoint and parsed.page_count >= 120:
+                with suppress(OSError):
+                    checkpoint.unlink(missing_ok=True)
+            return record
         except Exception:
-            target.unlink(missing_ok=True)
+            if existing is None:
+                target.unlink(missing_ok=True)
             raise
 
     def index_parsed(
@@ -153,9 +213,9 @@ class Workbench:
             page_status=parsed.page_status,
             page_methods=parsed.page_methods,
         )
+        status("Saving the document index")
         self.workspace.save(record, embeddings)
         self.indexes[doc_id] = self.workspace.load(doc_id)
-        status("Document ready")
         return record
 
     def list_documents(self) -> list[DocumentRecord]:
@@ -170,77 +230,125 @@ class Workbench:
         return self.settings.upload_dir / f"{doc_id}.pdf"
 
     def delete(self, doc_id: str) -> None:
-        with self.workspace.cloud_access_lock() if self._composer else nullcontext():
+        with self.workspace.ingest_lock(), self.workspace.cloud_access_lock() if self._composer else nullcontext():
             self.workspace.delete(doc_id)
             self.indexes.pop(doc_id, None)
             self.source_pdf(doc_id).unlink(missing_ok=True)
 
     def search(self, doc_id: str, query: str, *, use_rerank: bool = True):
-        reranker = self.reranker if use_rerank else None
         index = self.get(doc_id)
-        count = len(index.record.chunks)
-        # A long file needs a wider candidate pool so a late page is not crowded out.
-        k = 8 if count > 40 else 6
-        candidates = min(80, max(24, count // 3))
-        return index.search(query, self.embedder, reranker, k=k, candidates=candidates)
+        size = len(index.record.chunks)
+        k = 10 if size > 250 else 8 if size > 40 else 6
+        return self._search_indexes([index], query, use_rerank=use_rerank, k=k)
 
     def search_library(self, query: str, *, use_rerank: bool = True, k: int = 6, doc_ids: list[str] | None = None):
-        """Search the selected indexes, then rank the pool on shared signals.
-
-        Each document is retrieved on its own, because BM25 scores do not compare
-        across indexes. The pooled chunks are then ordered by embedding cosine,
-        which does share a space, and by how many query tokens they contain.
-        """
-
-        wide = HybridRetriever(k=8, candidates=24)
-        query_vec = np.asarray(self.embedder.embed_query(query), dtype=np.float32)
-        query_tokens = tokenize(query)
-        chosen: dict[tuple[str, str], tuple] = {}
-        indexes = self.indexes.values() if doc_ids is None else [self.get(doc_id) for doc_id in doc_ids]
-        for index in indexes:
-            hits = wide.search(
-                query,
-                index.record.chunks,
-                index.embeddings,
-                self.embedder,
-                index.bm25,
-                None,
-            )
-            positions = {id(chunk): offset for offset, chunk in enumerate(index.record.chunks)}
-            for hit in hits:
-                hit.doc_id = index.record.doc_id
-                hit.filename = index.record.filename
-                row = positions.get(id(hit.chunk))
-                dense = 0.0
-                if row is not None and index.embeddings.size:
-                    dense = float(index.embeddings[row] @ query_vec)
-                overlap = 0
-                if query_tokens:
-                    have = set(tokenize(hit.chunk.embed_text))
-                    overlap = sum(1 for token in query_tokens if token in have)
-                key = (hit.doc_id, hit.chunk.chunk_id)
-                previous = chosen.get(key)
-                if previous is None or dense > previous[1]:
-                    chosen[key] = (hit, dense, overlap)
-        dense_order = sorted(chosen, key=lambda key: chosen[key][1], reverse=True)
-        overlap_order = sorted(chosen, key=lambda key: (chosen[key][2], chosen[key][1]), reverse=True)
-        fused_keys = fuse_keyed([dense_order, overlap_order], k=max(k, 24))
-        pool = [chosen[key][0] for key in fused_keys]
-        for hit, key in zip(pool, fused_keys):
-            hit.score = chosen[key][1]
-        reranker = self.reranker if use_rerank else None
-        if reranker is not None and pool:
-            scores = reranker.rerank(query, [hit.chunk for hit in pool])
-            if scores is not None:
-                paired = sorted(zip(pool, scores, strict=True), key=lambda item: item[1], reverse=True)
-                pool = []
-                for hit, score in paired:
-                    hit.rerank_score = float(score)
-                    pool.append(hit)
-        top = pool[:k]
+        indexes = list(self.indexes.values()) if doc_ids is None else [self.get(doc_id) for doc_id in doc_ids]
+        if not indexes:
+            return []
+        top = self._search_indexes(indexes, query, use_rerank=use_rerank, k=k)
         for offset, hit in enumerate(top):
             hit.cite_id = f"s{offset:02d}"
         return top
+
+    def _search_indexes(self, indexes, query: str, *, use_rerank: bool, k: int):
+        if self._uses_workspace_models:
+            try:
+                self.workspace.claim_model_owner()
+            except BlockingIOError as exc:
+                raise GenerationError("Another Workbench process owns the models for this workspace.") from exc
+        try:
+            with self.workspace.compute_lock(blocking=False):
+                return self._search_targets(indexes, query, use_rerank=use_rerank, k=k)
+        except BlockingIOError as exc:
+            raise GenerationError("The workspace is preparing document search. Try again when it finishes.") from exc
+
+    def _search_targets(self, indexes, query: str, *, use_rerank: bool, k: int):
+        parts = question_parts(query)
+        if not parts and any(index.record.page_count > 120 for index in indexes):
+            clauses = re.split(r"\s+and\s+", query, maxsplit=1, flags=re.I)
+            if len(clauses) == 2 and all(len(query_terms(clause)) >= 2 for clause in clauses):
+                parts = clauses
+        # Keep one best result per subquestion ahead of general context. Each
+        # subquestion uses a small local candidate pool and no cross-encoder.
+        focused = [self._rank_indexes(indexes, part, k=2, use_rerank=False) for part in parts]
+        overall = self._rank_indexes(indexes, query, k=k, use_rerank=use_rerank)
+        ordered = [hits[0] for hits in focused if hits] + overall[:max(2, k // 2)]
+        ordered.extend(hit for hits in focused for hit in hits[1:])
+        ordered.extend(overall)
+        unique = {}
+        for hit in ordered:
+            unique.setdefault((hit.doc_id, hit.chunk.chunk_id), hit)
+        return list(unique.values())[:k]
+
+    def _rank_indexes(self, indexes, query: str, *, k: int, use_rerank: bool):
+        query_vec = np.asarray(self.embedder.embed_query(query), dtype=np.float32)
+        terms = query_terms(query)
+        codes = identifiers(query)
+        chosen = {}
+        direct = {}
+        exact_signals = {}
+        for index in indexes:
+            record = index.record
+            count = len(record.chunks)
+            candidates = min(96, max(24, count // 3, record.page_count // 6))
+            breadth = min(candidates, max(8, k, 8 + count // 80))
+            hits = index.search(query, self.embedder, k=breadth, candidates=candidates, query_vec=query_vec)
+            pages = requested_pages(query, record.page_count)
+            for offset, chunk in enumerate(record.chunks):
+                key = (record.doc_id, chunk.chunk_id)
+                matching_pages = {page for page in pages if chunk.page_start <= page <= chunk.page_end}
+                matching_codes = index.identifiers[offset] & codes
+                heading_terms = query_terms(chunk.section_label) & terms if count > 40 else set()
+                heading = len(heading_terms) >= 2
+                if matching_pages or matching_codes or heading:
+                    body = len(query_terms(chunk.text) & terms)
+                    direct[key] = (bool(matching_pages), len(matching_codes), len(heading_terms), body, chunk.kind == "table")
+                    exact_signals[key] = {("page", record.doc_id, page) for page in matching_pages} | {
+                        ("code", record.doc_id, code) for code in matching_codes
+                    }
+                    hit = Hit(chunk, 0.0, None, None, doc_id=record.doc_id, filename=record.filename)
+                    chosen[key] = (hit, float(index.embeddings[offset] @ query_vec), body)
+            positions = {id(chunk): offset for offset, chunk in enumerate(record.chunks)}
+            for hit in hits:
+                key = (record.doc_id, hit.chunk.chunk_id)
+                dense = float(index.embeddings[positions[id(hit.chunk)]] @ query_vec)
+                overlap = len(set(tokenize(hit.chunk.embed_text)) & terms)
+                chosen[key] = (hit, dense, overlap)
+        dense_order = sorted(chosen, key=lambda key: -chosen[key][1])
+        overlap_order = sorted(chosen, key=lambda key: -chosen[key][2])
+        fused = fuse_keyed([dense_order, overlap_order], k=48)
+        # Pin explicit page/identifier hits plus strong heading matches. Give
+        # each requested identifier and page a shot before broader reranking.
+        ranked_direct = sorted(direct, key=lambda key: (direct[key], chosen[key][1]), reverse=True)
+        pinned = []
+        covered = set()
+        for key in ranked_direct:
+            signals = exact_signals[key]
+            if signals and not signals <= covered:
+                pinned.append(key)
+                covered.update(signals)
+            if len(pinned) >= min(k, 5):
+                break
+        if not pinned and ranked_direct and direct[ranked_direct[0]][3] > 0:
+            pinned.append(ranked_direct[0])
+        pool = [chosen[key][0] for key in fused if key not in pinned]
+        exact_single_lookup = len(indexes) == 1 and pinned and (
+            any(signal[0] == "page" for signal in covered) or
+            codes and codes <= {signal[2] for signal in covered if signal[0] == "code"}
+        )
+        available = available_memory_kib()
+        reranker = self.reranker if use_rerank and not exact_single_lookup and (
+            available is None or available >= 768 * 1024
+        ) else None
+        if reranker is not None and pool:
+            scores = reranker.rerank(query, [hit.chunk for hit in pool])
+            if scores is not None:
+                for hit, score in zip(pool, scores, strict=True):
+                    hit.rerank_score = float(score)
+                pool.sort(key=lambda hit: hit.rerank_score, reverse=True)
+        for hit, dense, _ in chosen.values():
+            hit.score = dense
+        return ([chosen[key][0] for key in pinned] + pool)[:k]
 
     def ask(self, doc_id: str, question: str, history: list[dict] | None = None, *,
             use_rerank: bool = True, history_token: str = ""):
@@ -269,11 +377,25 @@ class Workbench:
             if retrieval_question != question and len(prior_questions) > 1:
                 retrieval_question = " ".join([question, *reversed([item[:400] for item in prior_questions])])
             if library:
-                hits = self.search_library(retrieval_question, use_rerank=use_rerank, doc_ids=doc_ids)
+                k = 8 if any(record.page_count > 120 for record in records) or len(records) > 2 else 6
+                hits = self.search_library(retrieval_question, use_rerank=use_rerank, k=k, doc_ids=doc_ids)
             else:
                 hits = self.search(doc_ids[0], retrieval_question, use_rerank=use_rerank)
+            if not compare_requested(question):
+                for hit in hits:
+                    if hit.chunk.table_rows:
+                        hit.chunk = focus_row(hit.chunk, retrieval_question)
+            pairs = relationship_evidence(records, retrieval_question) if len(records) > 1 and compare_requested(question) else []
+            if pairs:
+                for offset, hit in enumerate(hit for pair in pairs for hit in (pair.left, pair.right)):
+                    hit.cite_id = f"s{offset:02d}"
+                for offset, hit in enumerate(hits, start=2 * len(pairs)):
+                    hit.cite_id = f"s{offset:02d}"
             names = ", ".join(record.filename for record in records)
-            result = self.generator().answer(question, hits, filename=names, history=history, library=library)
+            result = self.generator().answer(question, hits, filename=names, history=history, library=library,
+                                             evidence_pairs=pairs)
+            if any(record.truncated for record in records):
+                result.warnings.append("An earlier index covers only part of a selected PDF. Rebuild it in Documents for full coverage.")
             if retrieval_question != question:
                 result.warnings.append(
                     "Retrieval expanded this follow-up with the previous question. The answer still uses the current wording."
@@ -335,11 +457,13 @@ class Workbench:
         return self.settings.llm_provider == "cursor_composer"
 
     def cloud_eligible(self, record: DocumentRecord) -> bool:
-        return self.workspace.cloud_approved(record)
+        return (self._composer and self.settings.cursor_ai_always_on) or self.workspace.cloud_approved(record)
 
     def set_cloud_approval(self, doc_id: str, sha256: str, *, approved: bool) -> None:
         with self.workspace.cloud_access_lock():
             record = self.get(doc_id).record
+            if self._composer and self.settings.cursor_ai_always_on:
+                raise CloudAccessError("AI analysis is enabled for the entire workspace.")
             if record.sha256 != sha256:
                 raise CloudAccessError("The document changed. Review it again before changing its approval.")
             if approved and not self._matches_local_pdf(record):
@@ -392,17 +516,47 @@ class Workbench:
         return GroundedGenerator(self._llm, context_chars=self.settings.context_chars)
 
 
+def _load_parsing_checkpoint(path: Path, key) -> ParseResult | None:
+    try:
+        with path.open(encoding="utf-8") as handle:
+            metadata = json.loads(handle.readline())
+            if metadata != [1, *key]:
+                return None
+            fields = json.loads(handle.readline())
+            for name in ("page_status", "page_methods"):
+                fields[name] = {int(page): value for page, value in fields[name].items()}
+            return ParseResult([ParsedBlock(**json.loads(line)) for line in handle], **fields)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _save_parsing_checkpoint(path: Path, key, parsed: ParseResult) -> None:
+    temporary = path.with_suffix(".tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps([1, *key]) + "\n")
+            fields = {name: value for name, value in vars(parsed).items() if name != "blocks"}
+            handle.write(json.dumps(fields) + "\n")
+            for block in parsed.blocks:
+                handle.write(json.dumps(asdict(block)) + "\n")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _embed_batched(embedder, texts: list[str], status) -> np.ndarray:
     if not texts:
         return np.zeros((0, 1), dtype=np.float32)
-    batch = 32
-    parts = []
+    batch = 16
+    recovered = None
     for start in range(0, len(texts), batch):
         stop = min(start + batch, len(texts))
-        if len(texts) > batch:
-            status(f"Preparing search · {stop} of {len(texts)} sections")
-        parts.append(np.asarray(embedder.embed_documents(texts[start:stop]), dtype=np.float32))
-    return parts[0] if len(parts) == 1 else np.vstack(parts)
+        status(f"Preparing search · sections {start + 1}–{stop} of {len(texts)}")
+        vectors = np.asarray(embedder.embed_documents(texts[start:stop]), dtype=np.float32)
+        if recovered is None:
+            recovered = np.empty((len(texts), vectors.shape[1]), dtype=np.float32)
+        recovered[start:stop] = vectors
+    return recovered
 
 
 def section_outline(chunks: list[Chunk]) -> list[str]:

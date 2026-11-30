@@ -36,11 +36,13 @@ The generator talks to a chat-completions client. `GroqChatLLM` is the default. 
 
 **Tables stay grids.** Docling's TableFormer export becomes `columns` and `rows` on the block. The chunker never splits a row. If a table is too long for one chunk, each part repeats the header and records `table part i/n`. Structured extraction copies those rows into the result. The model is told not to emit a tables array. A wrong number in a fee schedule is usually a regeneration error, so the grid bypasses the model.
 
-**Hybrid retrieval, light rerank.** Fees, party names, and cell strings are lexical. Paraphrases are not. BM25 and cosine search each return a candidate list. Reciprocal rank fusion merges them without pretending the raw scores share a scale. `cross-encoder/ms-marco-MiniLM-L-6-v2` reorders that short list. If the reranker cannot load, search still returns the fused list.
+**Hybrid retrieval.** BM25 and embedding similarity find passages for factual questions and paraphrases. Candidate pools adapt to index size within fixed limits. Search gives priority to explicitly requested pages, exact references, and matching headings. Multi-part questions get separate local searches. The optional CPU reranker loads on demand and is skipped for direct single-document lookups and low available memory.
+
+**Cross-document relationships.** Broad comparisons look for shared identifiers, organizations, named table rows, and explicit document references in the selected indexes. Matching passages go to Composer in pairs, including the column labels and available values. Composer is instructed to cite both sides of a relationship and distinguish formal references from connections inferred from the records.
 
 **Citations are ids, not free-typed page numbers.** Every chunk is `c000`, `c001`, … before the prompt is built. The model may cite only those ids. `resolve_citations` drops anything else, and the UI says so. Each kept id expands to page, section path, and, for a table, the grid. Retrieved chunks are listed separately from the sentences the model chose to cite, so a missed bracket does not hide the evidence. Quotes on extracted fields are checked as substrings of the cited chunk.
 
-**Page coverage is recorded individually.** Long PDFs use the text layer for straightforward single-column pages. Docling handles tables, scans, and complex layouts in bounded batches and retries difficult pages individually. The workspace reports readable, blank, failed, and unprocessed pages. The default limits are 120 pages and 100 MB.
+**Page coverage is recorded individually.** Long PDFs use the text layer for straightforward single-column pages. Docling handles tables, scans, and complex layouts in bounded batches and retries difficult pages individually. The workspace reports readable, blank, failed, and unprocessed pages. The default limits are 500 pages and 100 MB. Over-limit PDFs are rejected before indexing. For an earlier truncated index, use **Rebuild full index** in Documents or re-upload the same PDF. The source PDF and saved citations keep their document identity.
 
 **Classification is a cue counter.** Invoice, contract, technical, procedure, report, form, correspondence, or other. It does not call the LLM. Two matching cues are required, otherwise the label stays `other`. **Run class workflow** uses that label to pick an extraction instruction and writes `workflow.json` next to the index. Ingest itself does not call the model.
 
@@ -60,9 +62,9 @@ cp .env.example .env
 streamlit run app/streamlit_app.py
 ```
 
-The browser opens to **Document conversation**. Select one or more PDFs, ask a question, and click a numbered source to open the referenced page alongside the chat. Use **Documents** to add PDFs, search locally, review page coverage, and manage AI access. Extraction, workflows, and evaluation are under **Advanced tools**.
+The browser opens to **Document conversation**. Select one or more PDFs, ask a question, and click a numbered source to open the referenced page alongside the chat. Use **Documents** to add PDFs, search locally, and review page coverage. Extraction, workflows, and evaluation are under **Advanced tools**.
 
-With Composer, each PDF starts local only. Use **Enable AI analysis** in Documents after confirming you are authorized to share the public, synthetic, or otherwise non-confidential material. Approval is stored with the exact PDF hash. Questions and bounded excerpts go to Cursor. Revoking approval stops future submissions for that PDF. It does not remove earlier remote history. See [INTERVIEW_DEMO.md](INTERVIEW_DEMO.md) for the demo and observed limits.
+Set `DIW_CURSOR_AI_ALWAYS_ON=1` to use Composer immediately with existing and newly uploaded PDFs. Add only documents you are authorized to share with Cursor. Questions and relevant excerpts go to Cursor when you use chat or run an analysis. With workspace-wide access off, enable AI analysis in Documents for each PDF you are authorized to share. Per-PDF approval is stored with the exact PDF hash and can be revoked for future submissions. See [INTERVIEW_DEMO.md](INTERVIEW_DEMO.md) for the demo and observed limits.
 
 The same index is exposed locally, without a public URL:
 
@@ -135,14 +137,15 @@ For extract mode, use the "Key fields" preset. The fee table under the answer sh
 
 ## Production controls in this repo
 
-- Uploads default to 120 pages and 100 MB. OCR is decided per page. A text layer on one page does not turn OCR off for a scanned page. A page with digital text and a large image is still OCR'd. Longer runs are parsed in batches of 10 text pages or 4 OCR pages. A failed batch is retried one page at a time. A partial Docling conversion is kept and named in the warnings. Coverage counts total, processed, failed, blank, and OCR-required pages separately.
+- Uploads default to 500 pages and 100 MB. Straightforward digital pages use their text layer. Docling handles layout in batches of up to 6 pages and OCR in batches of up to 2 pages. A failed batch is retried one page at a time. The index records readable, blank, failed, and unprocessed pages separately.
+- The workspace indexes one PDF at a time on CPU and uses embedding batches of 16 sections. The browser shows progress and **Cancel indexing** stops after the current batch. On Linux, ingestion checks available system memory between batches and stops below 512 MiB. A completed large extraction can be reused if its embedding stage is interrupted. A single process owns the workspace models.
 - If Docling drops a text-layer table, a text-position grid is added and labelled as not a TableFormer result. When that grid cannot be formed, the missing lines are kept as text with an incomplete-extraction warning. The input file is not rewritten to hide the miss.
 - Search widens the candidate pool as the chunk count grows, so a rare fact on a late page stays reachable. A follow-up that uses a pronoun is expanded with the previous user question before retrieval. The generator still sees the current wording.
-- A summary digest includes every chunk, and the warning names those chunk ids. A table digest can omit middle rows, and that omission is stated. If a later digest batch fails, the summary is an error, not a successful full-document summary.
+- A long Composer summary uses one call and selects representative chapter passages. It can omit sections and table rows. Ask a focused question for source evidence of a specific financial or technical value.
 - **Run class workflow** accepts a field only when its citation is real, its quote is in that chunk, and the quote contains the value's numbers and units. A wrong table row is rejected. An interpretation that is not a checked number or unit goes to review. The saved `workflow.json` records `pass`, `review`, or `fail`.
 - Groq calls time out (`DIW_GROQ_TIMEOUT`, default 60s), do not use the SDK's hidden retries, and retry only rate limits and 5xx. A rate limit waits for the server's own "try again" hint. A 401 becomes "Groq rejected the API key" with the key redacted.
 - Prompts and error strings are scrubbed for `gsk_…`, bearer tokens, and the configured key before they leave the process.
-- Questions and extract instructions are capped at 4000 characters. Uploads are capped at 100 MB and 120 pages.
+- Questions and extract instructions are capped at 4000 characters. Uploads are capped at 100 MB and 500 pages.
 - Index writes are atomic. Document ids are hex only, so a path cannot escape `data/index`.
 - An answer with no citation is rewritten once against the same retrieved chunks.
 - Set `DIW_APP_PASSWORD` before binding the app to anything other than localhost. The check uses `hmac.compare_digest`.

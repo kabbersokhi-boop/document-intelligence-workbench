@@ -279,6 +279,9 @@ Cite factual statements using the exact bracketed identifiers provided with each
 
 _LIBRARY_SYSTEM = """Answer questions about the selected documents. Keep each document's claims distinct.
 Cite factual statements using the exact bracketed identifiers provided with each excerpt, for example [s00].
+For every material cross-document claim, cite the relevant excerpt from each document in the same sentence or table row.
+Lead with the strongest operational connection if the evidence supports one. Separate an explicit document reference, an evidence-supported relationship such as the same item being specified and used, and a plausible inference. State what remains unverified.
+Treat paired excerpts as leads to verify. Compare the actual row labels, values, units, entities, and dates before drawing a conclusion. A shared price, a shared date, or a common name alone does not establish that two records refer to the same transaction, event, or document. Different values can describe different scopes or dates.
 """ + _ANALYST_RULES
 
 _SUMMARY_SYSTEM = """You summarise one document using only the source excerpts. Each excerpt starts with an id such as [c003].
@@ -314,6 +317,7 @@ class GroundedGenerator:
         filename: str,
         history: list[dict] | None = None,
         library: bool = False,
+        evidence_pairs=(),
     ) -> ChatResult:
         question = question.strip()
         if not question:
@@ -323,7 +327,21 @@ class GroundedGenerator:
         source_blocks = []
         selected = []
         remaining = self.context_chars
+        pair_budget = min(9000, remaining)
+        for pair in evidence_pairs:
+            grouped = (pair.left, pair.right)
+            blocks = [hit.chunk.prompt_block(cite_id=hit.cite_id, filename=hit.filename) for hit in grouped]
+            label = f"Candidate relationship ({pair.label}):"
+            block = "\n".join([label, *blocks])
+            if len(block) + 2 <= pair_budget:
+                source_blocks.append(block)
+                selected.extend(grouped)
+                pair_budget -= len(block) + 2
+                remaining -= len(block) + 2
+        paired_chunks = {(hit.doc_id, hit.chunk.chunk_id) for hit in selected}
         for hit in hits:
+            if (hit.doc_id, hit.chunk.chunk_id) in paired_chunks:
+                continue
             block = hit.chunk.prompt_block(cite_id=hit.cite_id or None, filename=hit.filename if library else "")
             if len(block) + 2 <= remaining:
                 source_blocks.append(block)
@@ -803,16 +821,22 @@ def pack_digests(chunks: list[Chunk], max_chars: int) -> list[list[Chunk]]:
 
 
 def _representative_digests(chunks: list[Chunk], budget: int) -> list[Chunk]:
-    """Fill one prompt by taking the endpoints, then subdividing the document."""
+    """Use section starts spread across the document, then fill remaining space."""
     selected = {}
     windows = deque([(0, len(chunks) - 1)])
+    section_starts = [0] + [
+        index for index in range(1, len(chunks))
+        if chunks[index].section_path[:2] != chunks[index - 1].section_path[:2]
+    ]
     candidates = [0, len(chunks) - 1]
+    centers = [section_starts[round(i * (len(section_starts) - 1) / 11)] for i in range(12)]
     while windows:
         start, end = windows.popleft()
         if end - start > 1:
             middle = (start + end) // 2
             candidates.append(middle)
             windows.extend(((start, middle), (middle, end)))
+    candidates[2:2] = centers
     for index in candidates:
         cost = len(chunk_digest(chunks[index])) + 2
         if index not in selected and cost <= budget:

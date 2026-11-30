@@ -51,6 +51,7 @@ class Settings:
     cursor_max_runs: int = 5
     cursor_mcp_reviewed: str = ""
     cursor_inheritance_reviewed: bool = False
+    cursor_ai_always_on: bool = False
 
     @property
     def upload_dir(self) -> Path:
@@ -82,7 +83,7 @@ def load_settings() -> Settings:
         rerank_model=os.environ.get("DIW_RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2").strip(),
         data_dir=data_dir,
         ocr=_flag("DIW_OCR", True),
-        max_pages=int(os.environ.get("DIW_MAX_PAGES", "120")),
+        max_pages=int(os.environ.get("DIW_MAX_PAGES", "500")),
         max_upload_mb=int(os.environ.get("DIW_MAX_UPLOAD_MB", "100")),
         context_chars=int(os.environ.get("DIW_CONTEXT_CHARS", "24000")),
         groq_timeout=float(os.environ.get("DIW_GROQ_TIMEOUT", "60")),
@@ -96,4 +97,5 @@ def load_settings() -> Settings:
         cursor_max_runs=int(os.environ.get("DIW_CURSOR_MAX_RUNS", "5")),
         cursor_mcp_reviewed=os.environ.get("DIW_CURSOR_MCP_REVIEWED_VERSION", "").strip(),
         cursor_inheritance_reviewed=_flag("DIW_CURSOR_INHERITANCE_REVIEWED", False),
+        cursor_ai_always_on=_flag("DIW_CURSOR_AI_ALWAYS_ON", False),
     )

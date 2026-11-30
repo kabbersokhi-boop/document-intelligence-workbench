@@ -82,6 +82,13 @@ class DocumentRecord:
     page_status: dict[int, str] = field(default_factory=dict)
     page_methods: dict[int, str] = field(default_factory=dict)
 
+    @property
+    def truncated(self) -> bool:
+        if self.pages_processed is not None:
+            return self.pages_processed < self.page_count
+        return any("only the first" in warning.lower() and "were processed" in warning.lower()
+                   for warning in self.warnings)
+
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["schema"] = 1

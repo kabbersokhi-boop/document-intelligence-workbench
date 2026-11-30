@@ -26,10 +26,27 @@ _SKIP_LABELS = {"page_header", "page_footer", "furniture", "picture", "chart"}
 _HEADING_LABELS = {"title", "section_header"}
 _TEXT_LAYER_MIN = 40
 _LARGE_IMAGE_RATIO = 0.08
+_LAYOUT_BATCH = 6
+_OCR_BATCH = 2
 
 
 class DocumentParseError(Exception):
     """The file could not be read as a PDF at all."""
+
+
+class IngestionCancelled(DocumentParseError):
+    """The index was cancelled before its commit point."""
+
+
+def available_memory_kib() -> int | None:
+    try:
+        with Path("/proc/meminfo").open() as memory:
+            for line in memory:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 @dataclass
@@ -47,7 +64,7 @@ class ParseResult:
 
 
 class DoclingParser:
-    def __init__(self, *, ocr: bool = True, max_pages: int = 30, page_timeout_s: int = 180) -> None:
+    def __init__(self, *, ocr: bool = True, max_pages: int = 500, page_timeout_s: int = 180) -> None:
         self.ocr = ocr
         self.max_pages = max_pages
         self.page_timeout_s = page_timeout_s
@@ -68,14 +85,14 @@ class DoclingParser:
         if page_count < 1:
             raise DocumentParseError("The PDF has no pages.")
 
-        warnings: list[str] = []
-        limited = page_count
         if page_count > self.max_pages:
-            limited = self.max_pages
-            warnings.append(
-                f"This PDF has {page_count} pages. Only the first {self.max_pages} were processed."
+            raise DocumentParseError(
+                f"This PDF has {page_count} pages. The workspace limit is {self.max_pages} pages. "
+                "Split the PDF before uploading it."
             )
 
+        warnings: list[str] = []
+        limited = page_count
         counts = page_text_counts(path, limited)
         image_pages = set(pages_with_large_images(path, limited))
         ocr_required = ocr_required_pages(counts, image_pages, enabled=self.ocr, page_count=limited)
@@ -101,8 +118,11 @@ class DoclingParser:
         status(f"Checking the layout of {limited} pages")
         digital, empty = inspect_pdf_pages(path, limited, fast=limited >= 30)
         runs = layout_runs(limited, set(ocr_required), digital.keys() | empty)
-        self._converter = None
-        self._active_ocr = None
+        full_ocr = image_pages.intersection(both)
+        # Keep one pipeline in memory. Finish each mode before switching models.
+        def layout_mode(run):
+            use_ocr, start, end = run
+            return use_ocr, use_ocr and any(number in full_ocr for number in range(start, end + 1))
 
         blocks = [block for page_blocks in digital.values() for block in page_blocks]
         methods = {number: "PDF text layer" for number in digital}
@@ -110,19 +130,17 @@ class DoclingParser:
             status(f"Read {len(digital)} of {limited} pages directly from the PDF text layer")
         failed: list[int] = []
         figures = 0
-        for use_ocr, start, end in runs:
+        completed = len(digital) + len(empty)
+        for use_ocr, start, end in sorted(runs, key=layout_mode):
             span_label = str(start) if start == end else f"{start}–{end}"
-            status(f"Reading layout on page{'s' if start != end else ''} {span_label} of {limited}")
+            status(f"Reading layout · pages {span_label} · {completed} of {limited} pages checked")
             for number in range(start, end + 1):
                 methods[number] = "Docling layout + OCR" if use_ocr else "Docling layout"
-            full_page = use_ocr and any(
-                number in image_pages and counts.get(number, 0) >= _TEXT_LAYER_MIN
-                for number in range(start, end + 1)
-            )
+            _, full_page = layout_mode((use_ocr, start, end))
             self._set_ocr(use_ocr, full_page=full_page)
             span = end - start + 1
-            batch = 4 if use_ocr else 10
-            if span > 12:
+            batch = _OCR_BATCH if use_ocr else _LAYOUT_BATCH
+            if span > batch:
                 warnings.append(f"Pages {start}–{end}: parsing in batches of {batch} pages.")
                 window, page_warnings, page_failed, page_figures = self._parse_windows(
                     path, start, end, batch, status
@@ -133,7 +151,9 @@ class DoclingParser:
             warnings.extend(page_warnings)
             failed.extend(page_failed)
             figures += page_figures
+            completed += span
 
+        status("Checking page coverage and recovering missing text where available")
         supplement_missing_layout(path, blocks, limited, warnings, skip=digital.keys() | empty)
         blocks.sort(key=lambda block: block.page)
         readable = {block.page for block in blocks if _alphanumeric([block])}
@@ -185,7 +205,7 @@ class DoclingParser:
         self._active_ocr = use_ocr
         self._full_page_ocr = full_page
         self._converter = None
-        batch = 4 if use_ocr else 10
+        batch = _OCR_BATCH if use_ocr else _LAYOUT_BATCH
         self.page_timeout_s = (150 if use_ocr else 45) * batch
 
     def _parse_span(
@@ -250,6 +270,8 @@ class DoclingParser:
                 blocks.extend(window)
                 for note in page_warnings:
                     warnings.append(f"Pages {start}–{end}: {note}")
+            except IngestionCancelled:
+                raise
             except Exception as exc:
                 warnings.append(
                     f"Pages {start}–{end} failed as a batch ({type(exc).__name__}: {exc}). Retrying one page at a time."

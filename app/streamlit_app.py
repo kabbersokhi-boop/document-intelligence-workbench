@@ -10,6 +10,7 @@ from __future__ import annotations
 import hmac
 import json
 import re
+import shutil
 from collections import Counter
 from uuid import uuid4
 import sys
@@ -25,11 +26,12 @@ import streamlit as st
 
 from diw.config import load_settings
 from diw.generation import GenerationError, tables_from_chunks
-from diw.parsing import DocumentParseError
+from diw.parsing import DocumentParseError, IngestionCancelled
 from diw.pipeline import CloudAccessError, Workbench
-from diw.preview import render_page
+from diw.preview import PDFIUM_LOCK, render_page
 from diw.types import Citation
 from diw.workflows import instruction_for
+from ingestion_jobs import IngestionJob, IngestionJobs
 
 st.set_page_config(page_title="Document Workspace", layout="wide", initial_sidebar_state="auto")
 st.markdown(
@@ -83,6 +85,11 @@ PRESETS = {
 @st.cache_resource
 def get_workbench() -> Workbench:
     return Workbench()
+
+
+@st.cache_resource
+def get_ingestion_jobs() -> IngestionJobs:
+    return IngestionJobs()
 
 
 def _gate(password: str) -> bool:
@@ -196,7 +203,10 @@ def _saved_runs(settings) -> list[dict]:
         return []
     try:
         runs = json.loads(path.read_text(encoding="utf-8"))
-        return [row for row in runs if isinstance(row, dict) and row.get("agent_id") == settings.cursor_agent_id]
+        return [
+            row for row in runs
+            if isinstance(row, dict) and row.get("agent_id", settings.cursor_agent_id) == settings.cursor_agent_id
+        ]
     except (OSError, ValueError, TypeError):
         st.warning("The Composer run ledger could not be read.")
         return []
@@ -206,22 +216,31 @@ def _documents(workbench, records) -> None:
     st.title("Documents")
     with st.container(border=True):
         upload = st.file_uploader("Upload a PDF", type="pdf", key="pdf_upload",
-                                  help=f"Up to {workbench.settings.max_upload_mb} MB. Files are read locally.")
+                                  help=f"Up to {workbench.settings.max_pages} pages and "
+                                       f"{workbench.settings.max_upload_mb} MB. Files are read locally.")
+        if workbench.settings.llm_provider == "cursor_composer" and workbench.settings.cursor_ai_always_on:
+            st.caption("AI analysis is enabled for this workspace. Add PDFs you’re authorized to share with Cursor.")
+        jobs = get_ingestion_jobs()
         with st.container(horizontal=True):
-            if st.button("Add to workspace", type="primary", disabled=upload is None):
-                if _index_upload(workbench, upload, workbench.settings.ocr):
+            if st.button("Add to workspace", type="primary", disabled=upload is None or jobs.active):
+                _index_upload(workbench, upload, jobs)
+            if st.button("Load Helios samples", disabled=jobs.active):
+                if jobs.start("Helios samples", lambda job: _index_corpus(workbench, job)):
                     st.rerun()
-            if st.button("Load Helios samples"):
-                try:
-                    _index_corpus(workbench)
-                    st.rerun()
-                except (DocumentParseError, OSError) as exc:
-                    _display_error("The sample documents could not be opened.", exc)
-        if "uploaded_name" in st.session_state:
-            st.success(f"{st.session_state.pop('uploaded_name')} is ready.")
+        _ingestion_progress(jobs)
+        if notice := st.session_state.pop("ingestion_notice", None):
+            kind, message = notice
+            if kind == "success":
+                st.success(message)
+            elif kind == "warning":
+                st.warning(message)
+            else:
+                st.error(message)
     if not records:
         return
     names = {record.doc_id: record for record in records}
+    if ingested := st.session_state.pop("select_ingested_document", None):
+        st.session_state["library_id"] = ingested
     selected = st.session_state.get("library_id")
     if selected not in names:
         st.session_state["library_id"] = records[0].doc_id
@@ -234,6 +253,13 @@ def _documents(workbench, records) -> None:
         with detail:
             st.subheader(record.filename)
             _document_coverage(record)
+            if record.truncated and record.page_count <= workbench.settings.max_pages:
+                if st.button("Rebuild full index", key=f"rebuild:{record.doc_id}", disabled=jobs.active):
+                    def rebuild(job):
+                        return workbench.ingest(workbench.source_pdf(record.doc_id), record.filename,
+                                                on_status=job.update, cancelled=job.cancelled.is_set)
+                    if jobs.start(record.filename, rebuild):
+                        st.rerun()
             _authorization(workbench, record)
             with st.container(horizontal=True):
                 st.button("Chat with this document", on_click=_new_conversation, args=([record.doc_id],))
@@ -261,6 +287,8 @@ def _documents(workbench, records) -> None:
 
 
 def _document_coverage(record) -> None:
+    if record.truncated:
+        st.warning("This is an earlier partial index. Rebuild it or re-upload the PDF for full coverage.")
     if record.page_status:
         counts = Counter(record.page_status.values())
         st.caption(f"{record.page_count} pages · {counts['readable']} readable · {counts['blank']} blank · "
@@ -269,7 +297,7 @@ def _document_coverage(record) -> None:
             st.warning("Some pages could not be read or were outside the processing limit. Check the PDF before relying on an answer.")
     else:
         st.caption(f"{record.page_count} pages · Full page-by-page status is unavailable for this older index.")
-        if record.pages_failed or (record.pages_processed and record.pages_processed < record.page_count):
+        if record.pages_failed or record.truncated:
             st.warning("Some pages were not fully read. Check the PDF before relying on an answer.")
     if any(note.startswith("OCR is off") for note in record.warnings):
         st.warning("Text inside scanned images may be missing because text recognition was turned off.")
@@ -279,6 +307,8 @@ def _document_coverage(record) -> None:
 
 def _authorization(workbench, record) -> None:
     if workbench.settings.llm_provider != "cursor_composer":
+        return
+    if workbench.settings.cursor_ai_always_on:
         return
     if workbench.cloud_eligible(record):
         st.caption("AI analysis enabled for this PDF. Revoking approval stops future submissions. Earlier remote history is retained.")
@@ -306,8 +336,12 @@ def _local_search(workbench, record) -> None:
         with st.form(f"local:{record.doc_id}"):
             question = st.text_input("Search terms or question")
             if st.form_submit_button("Search") and question.strip():
-                hits = workbench.search(record.doc_id, question, use_rerank=workbench.settings.rerank)
-                st.session_state["local_results"] = (record.doc_id, [_citation_dict(_hit_citation(hit)) for hit in hits])
+                try:
+                    hits = workbench.search(record.doc_id, question, use_rerank=workbench.settings.rerank)
+                except GenerationError as exc:
+                    st.info(str(exc))
+                else:
+                    st.session_state["local_results"] = (record.doc_id, [_citation_dict(_hit_citation(hit)) for hit in hits])
         key, cites = st.session_state.get("local_results", ("", []))
         if key == record.doc_id:
             if cites:
@@ -384,8 +418,11 @@ def _viewer(workbench, record) -> None:
         key = f"page:{record.doc_id}"
         chosen = st.number_input("Page", min_value=1, max_value=max(1, record.page_count), step=1, key=key)
         focus = st.session_state.get(f"focus:{record.doc_id}")
-        chunk = next((chunk for chunk in record.chunks if chunk.chunk_id == focus), None)
-        boxes = [box for box in (chunk.boxes or []) if box["page"] == chosen] if chunk else []
+        saved_boxes = st.session_state.get(f"focus-boxes:{record.doc_id}")
+        if saved_boxes is None:
+            chunk = next((chunk for chunk in record.chunks if chunk.chunk_id == focus), None)
+            saved_boxes = (chunk.boxes or []) if chunk else []
+        boxes = [box for box in saved_boxes if box["page"] == chosen]
         note = f"Page {chosen} of {record.page_count}"
         if boxes:
             note += " · Evidence highlighted"
@@ -421,23 +458,50 @@ def _show_page(pdf_path: Path, page_number: int, boxes: list[dict], *, caption: 
     if not pdf_path.is_file():
         st.info("The PDF file is not on disk yet.")
         return
+    if not PDFIUM_LOCK.acquire(blocking=False):
+        st.info("Page preview is available after the current PDF finishes reading.")
+        return
     try:
         image = render_page(pdf_path, page_number, boxes)
     except Exception as exc:
         st.error(f"Could not render page {page_number} ({type(exc).__name__}).")
         return
+    finally:
+        PDFIUM_LOCK.release()
     st.image(image, caption=caption, width="stretch")
 
 
-def _index_path(workbench: Workbench, path: Path, filename: str, *, ocr: bool) -> None:
-    with st.status(f"Reading {filename}", expanded=True) as status:
-        record = workbench.ingest(path, filename, on_status=status.write, ocr=ocr)
-        status.update(label=f"{record.filename} is ready", state="complete")
-    st.session_state["library_id"] = record.doc_id
-    st.session_state["uploaded_name"] = record.filename
+@st.fragment(run_every=0.5)
+def _ingestion_progress(jobs: IngestionJobs) -> None:
+    job = jobs.current
+    if job is None:
+        return
+    if not job.future.done():
+        st.info(f"Reading {job.label} · {job.progress}")
+        if st.button("Cancel indexing", disabled=job.cancelled.is_set()):
+            job.cancelled.set()
+        if job.cancelled.is_set():
+            st.caption("Stopping after the current batch…")
+        return
+    if st.session_state.get("handled_ingestion") == job.id:
+        return
+    st.session_state["handled_ingestion"] = job.id
+    try:
+        record = job.future.result()
+    except IngestionCancelled as exc:
+        st.session_state["ingestion_notice"] = ("warning", str(exc))
+    except (DocumentParseError, OSError) as exc:
+        st.session_state["ingestion_notice"] = ("error", str(exc))
+    except Exception as exc:
+        st.session_state["ingestion_notice"] = ("error", f"The PDF could not be indexed ({type(exc).__name__}).")
+    else:
+        if record is not None:
+            st.session_state["select_ingested_document"] = record.doc_id
+            st.session_state["ingestion_notice"] = ("success", f"{record.filename} is ready.")
+    st.rerun()
 
 
-def _index_corpus(workbench: Workbench) -> None:
+def _index_corpus(workbench: Workbench, job: IngestionJob):
     folder = ROOT / "samples" / "corpus"
     files = [
         ("helios_parts_spec.pdf", False),
@@ -445,24 +509,36 @@ def _index_corpus(workbench: Workbench) -> None:
         ("helios_q3_report.pdf", False),
         ("helios_invoice_scan.pdf", True),
     ]
+    record = None
     for name, scan in files:
         path = folder / name
         if path.is_file():
-            _index_path(workbench, path, name, ocr=scan)
+            record = workbench.ingest(path, name, ocr=scan, on_status=job.update, cancelled=job.cancelled.is_set)
+    return record
 
 
-def _index_upload(workbench: Workbench, upload, ocr: bool) -> bool:
-    suffix = Path(upload.name).suffix.lower() or ".pdf"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as handle:
-        handle.write(upload.getvalue())
-        temporary = Path(handle.name)
+def _index_upload(workbench: Workbench, upload, jobs: IngestionJobs) -> None:
+    filename = upload.name
+    temporary = None
     try:
-        _index_path(workbench, temporary, upload.name, ocr=ocr)
-        return True
-    except (DocumentParseError, GenerationError, OSError) as exc:
-        _display_error("The PDF could not be added. Check that it opens and try uploading it again.", exc)
-        return False
-    finally:
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as handle:
+            temporary = Path(handle.name)
+            upload.seek(0)
+            shutil.copyfileobj(upload, handle, length=1024 * 1024)
+
+        def ingest(job):
+            try:
+                return workbench.ingest(temporary, filename, on_status=job.update, cancelled=job.cancelled.is_set)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+        started = jobs.start(filename, ingest)
+    except OSError:
+        st.error("The upload could not be saved locally.")
+        started = False
+    if started:
+        st.rerun()
+    if temporary is not None:
         temporary.unlink(missing_ok=True)
 
 
@@ -495,6 +571,8 @@ def _conversation(workbench, by_id) -> None:
             st.button("Manage AI access in Documents", on_click=_navigate, args=("Documents",))
         elif selection:
             st.caption("Questions and relevant excerpts are sent to an external AI service.")
+        if any(by_id[doc].truncated for doc in selection):
+            st.warning("A selected PDF has an earlier partial index. Rebuild it in Documents for full coverage.")
     with st.container(key="split"):
         viewer = by_id.get(st.session_state.get("viewer_id"))
         if viewer:
@@ -754,12 +832,14 @@ def _citation_dict(citation) -> dict:
         "excerpt": citation.excerpt,
         "table_columns": citation.table_columns,
         "table_rows": citation.table_rows,
+        "boxes": citation.boxes,
     }
 
 
-def _focus_doc(doc_id: str, chunk_id: str, page: int) -> None:
+def _focus_doc(doc_id: str, chunk_id: str, page: int, boxes=None) -> None:
     st.session_state["viewer_id"] = doc_id
     st.session_state[f"focus:{doc_id}"] = chunk_id
+    st.session_state[f"focus-boxes:{doc_id}"] = boxes
     st.session_state[f"page:{doc_id}"] = int(page)
 
 
@@ -834,7 +914,8 @@ def _source_action(citation, record, key, label, page=None) -> None:
     doc_id = citation.get("doc_id") or (record.doc_id if record is not None else "")
     filename = citation.get("filename") or (record.filename if record else "Source document")
     st.button(label, key=f"source:{key}", help=f"{filename} · {citation['section']}", disabled=not doc_id,
-              on_click=_focus_doc, args=(doc_id, citation["chunk_id"], page or citation["page_start"]))
+              on_click=_focus_doc, args=(doc_id, citation["chunk_id"], page or citation["page_start"],
+                                         citation.get("boxes") or []))
 
 
 def _source_cards(citations, record, key_prefix: str) -> None:

@@ -71,7 +71,7 @@ class SentenceTransformerEmbedder:
         if self._model is None:
             from sentence_transformers import SentenceTransformer
 
-            self._model = SentenceTransformer(self.model_name)
+            self._model = SentenceTransformer(self.model_name, device="cpu")
         return self._model
 
 
@@ -87,7 +87,7 @@ class CrossEncoderReranker:
         try:
             model = self._load()
             pairs = [(query, chunk.embed_text[:1800]) for chunk in chunks]
-            scores = model.predict(pairs, show_progress_bar=False)
+            scores = model.predict(pairs, batch_size=8, show_progress_bar=False)
             return [float(score) for score in scores]
         except Exception as exc:
             self.disabled_reason = f"{type(exc).__name__}: {exc}"
@@ -97,7 +97,7 @@ class CrossEncoderReranker:
         if self._model is None:
             from sentence_transformers import CrossEncoder
 
-            self._model = CrossEncoder(self.model_name)
+            self._model = CrossEncoder(self.model_name, device="cpu")
         return self._model
 
 
@@ -115,10 +115,13 @@ class HybridRetriever:
         embedder,
         bm25,
         reranker: CrossEncoderReranker | None = None,
+        *,
+        query_vec: np.ndarray | None = None,
     ) -> list[Hit]:
         if not chunks:
             return []
-        query_vec = np.asarray(embedder.embed_query(query), dtype=np.float32)
+        if query_vec is None:
+            query_vec = np.asarray(embedder.embed_query(query), dtype=np.float32)
         dense = _dense_order(query_vec, embeddings, self.candidates)
         lexical = _bm25_order(query, bm25, self.candidates)
         fused = reciprocal_rank_fusion([dense, lexical], self.rrf_k)
@@ -127,10 +130,11 @@ class HybridRetriever:
         pool = fused[: self.candidates]
         rerank_scores: dict[int, float] = {}
         if reranker is not None and pool:
-            scores = reranker.rerank(query, [chunks[index] for index in pool])
+            ranked_count = min(48, len(pool))
+            scores = reranker.rerank(query, [chunks[index] for index in pool[:ranked_count]])
             if scores is not None:
-                paired = sorted(zip(pool, scores, strict=True), key=lambda item: item[1], reverse=True)
-                pool = [index for index, _score in paired]
+                paired = sorted(zip(pool[:ranked_count], scores, strict=True), key=lambda item: item[1], reverse=True)
+                pool = [index for index, _score in paired] + pool[ranked_count:]
                 rerank_scores = {index: float(score) for index, score in paired}
         dense_rank = _rank_map(dense)
         bm25_rank = _rank_map(lexical)

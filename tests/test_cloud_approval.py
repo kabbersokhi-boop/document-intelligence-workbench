@@ -114,3 +114,32 @@ def test_api_requires_attestation_and_exact_hash(tmp_path):
     assert client.put(url, json={**approval, "approved": False}).status_code == 200
     assert client.post("/query", json=query).status_code == 403
     assert len(provider.prompts) == 1
+
+
+def test_workspace_wide_ai_access_covers_existing_and_new_documents(tmp_path):
+    settings = replace(_settings(tmp_path), llm_provider="cursor_composer")
+    provider = Capture()
+    original = Workbench(settings, parser=LocalParser(), embedder=HashEmbedder(), llm=provider)
+    source = tmp_path / "existing.pdf"
+    source.write_text("The existing synthetic generator has serial ML-20.")
+    existing = original.ingest(source, source.name)
+    assert not original.cloud_eligible(existing)
+
+    always_on = replace(settings, cursor_ai_always_on=True)
+    bench = Workbench(always_on, parser=LocalParser(), embedder=HashEmbedder(), llm=provider)
+    client = TestClient(create_app(bench))
+    upload = client.post("/documents", files={"file": ("new.pdf", b"The new synthetic generator has serial QJ-120.")})
+    assert upload.status_code == 200
+    new_id = upload.json()["doc_id"]
+    assert {row["doc_id"] for row in client.get("/documents").json() if row["ai_analysis_enabled"]} == {
+        existing.doc_id,
+        new_id,
+    }
+    query = {"doc_ids": [existing.doc_id, new_id], "question": "Compare both serial numbers."}
+    assert client.post("/query", json=query).status_code == 200
+    assert "ML-20" in provider.prompts[0]
+    assert "QJ-120" in provider.prompts[0]
+
+    bench.source_pdf(new_id).write_text("The archived file was replaced.")
+    assert client.post("/query", json=query).status_code == 403
+    assert len(provider.prompts) == 1

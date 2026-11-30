@@ -11,6 +11,8 @@ configured LLM. There is no tenant boundary here.
 from __future__ import annotations
 
 import tempfile
+import shutil
+from collections import Counter
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -58,6 +60,8 @@ def create_app(workbench: Workbench | None = None) -> FastAPI:
                     "chunks": len(record.chunks),
                     "sha256": record.sha256,
                     "ai_analysis_enabled": bench.cloud_eligible(record),
+                    "truncated": record.truncated,
+                    "page_outcomes": dict(Counter(record.page_status.values())),
                 }
             )
         return rows
@@ -68,10 +72,11 @@ def create_app(workbench: Workbench | None = None) -> FastAPI:
         name = Path(file.filename or "upload.pdf").name
         if Path(name).suffix.lower() != ".pdf":
             raise HTTPException(status_code=400, detail="Upload a PDF.")
-        data = file.file.read()
+        if file.size is not None and file.size > bench.settings.max_upload_mb * 1024 * 1024:
+            raise HTTPException(status_code=413, detail=f"Upload a file of at most {bench.settings.max_upload_mb} MB.")
         with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as handle:
-            handle.write(data)
             temporary = Path(handle.name)
+            shutil.copyfileobj(file.file, handle)
         try:
             record = bench.ingest(temporary, name, ocr=ocr)
         except DocumentParseError as exc:
@@ -83,6 +88,9 @@ def create_app(workbench: Workbench | None = None) -> FastAPI:
             "filename": record.filename,
             "classification": record.classification,
             "chunks": len(record.chunks),
+            "page_count": record.page_count,
+            "truncated": record.truncated,
+            "page_outcomes": dict(Counter(record.page_status.values())),
         }
 
     @app.put("/documents/{doc_id}/cloud-approval")
