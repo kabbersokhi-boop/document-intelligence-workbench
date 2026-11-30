@@ -238,10 +238,17 @@ def _library(workbench, records) -> None:
                     st.rerun()
                 except (DocumentParseError, OSError) as exc:
                     st.error(str(exc))
-            if st.button("Index sample agreement", width="stretch"):
-                sample = ROOT / "samples" / "services_agreement.pdf"
-                _index_path(workbench, sample, sample.name, ocr=False)
-                st.rerun()
+            for label, relative_path in (
+                ("Index sample agreement", "services_agreement.pdf"),
+                ("Index Docling report for local inspection", "corpus/docling_technical_report.pdf"),
+            ):
+                if st.button(label, width="stretch"):
+                    sample = ROOT / "samples" / relative_path
+                    try:
+                        _index_path(workbench, sample, sample.name, ocr=False)
+                        st.rerun()
+                    except (DocumentParseError, OSError) as exc:
+                        st.error(str(exc))
     with library_col:
         query = st.text_input("Search library", placeholder="Filename or document class")
         matching = [record for record in records if query.casefold() in f"{record.filename} {record.classification}".casefold()]
@@ -412,6 +419,7 @@ def _index_upload(workbench: Workbench, upload, ocr: bool) -> bool:
         temporary = Path(handle.name)
     try:
         _index_path(workbench, temporary, upload.name, ocr=ocr)
+        return True
     except (DocumentParseError, GenerationError, OSError) as exc:
         st.error(str(exc))
         return False
