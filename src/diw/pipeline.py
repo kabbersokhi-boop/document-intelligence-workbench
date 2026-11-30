@@ -23,7 +23,7 @@ from diw.retrieval import CrossEncoderReranker, HybridRetriever, SentenceTransfo
 from diw.store import DocumentIndex, Workspace
 from diw.textutil import tokenize
 from diw.types import Chunk, DocumentRecord, ParsedBlock
-from diw.workflows import instruction_for
+from diw.workflows import decide_fields, instruction_for
 
 
 class Workbench:
@@ -117,10 +117,7 @@ class Workbench:
         label, reason = classify_blocks(parsed.blocks)
         chunks = chunk_blocks(parsed.blocks)
         status(f"Embedding {len(chunks)} chunk{'s' if len(chunks) != 1 else ''}")
-        if chunks:
-            embeddings = self.embedder.embed_documents([chunk.embed_text for chunk in chunks])
-        else:
-            embeddings = np.zeros((0, 1), dtype=np.float32)
+        embeddings = _embed_batched(self.embedder, [chunk.embed_text for chunk in chunks], status)
         record = DocumentRecord(
             doc_id=doc_id,
             filename=filename,
@@ -159,7 +156,12 @@ class Workbench:
 
     def search(self, doc_id: str, query: str, *, use_rerank: bool = True):
         reranker = self.reranker if use_rerank else None
-        return self.get(doc_id).search(query, self.embedder, reranker)
+        index = self.get(doc_id)
+        count = len(index.record.chunks)
+        # A long file needs a wider candidate pool so a late page is not crowded out.
+        k = 8 if count > 40 else 6
+        candidates = min(80, max(24, count // 3))
+        return index.search(query, self.embedder, reranker, k=k, candidates=candidates)
 
     def search_library(self, query: str, *, use_rerank: bool = True, k: int = 6):
         """Search every indexed document, then rank the pool on shared signals.
@@ -268,6 +270,7 @@ class Workbench:
         record = index.record
         instruction = instruction_for(record.classification)
         result = self.extract(doc_id, instruction, use_rerank=use_rerank)
+        verdict = decide_fields(result.fields, result.summary)
         payload = {
             "doc_id": record.doc_id,
             "filename": record.filename,
@@ -275,8 +278,11 @@ class Workbench:
             "instruction": instruction,
             "summary": result.summary,
             "fields": result.fields,
+            "accepted_fields": verdict["accepted_fields"],
+            "rejected_fields": verdict["rejected_fields"],
+            "decision": verdict["decision"],
             "tables": result.tables,
-            "warnings": result.warnings,
+            "warnings": result.warnings + verdict["notes"],
             "model": result.model,
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
@@ -287,6 +293,19 @@ class Workbench:
         if self._llm is None:
             self._llm = build_llm(self.settings)
         return GroundedGenerator(self._llm, context_chars=self.settings.context_chars)
+
+
+def _embed_batched(embedder, texts: list[str], status) -> np.ndarray:
+    if not texts:
+        return np.zeros((0, 1), dtype=np.float32)
+    batch = 32
+    parts = []
+    for start in range(0, len(texts), batch):
+        stop = min(start + batch, len(texts))
+        if len(texts) > batch:
+            status(f"Embedding chunks {start + 1}–{stop} of {len(texts)}")
+        parts.append(np.asarray(embedder.embed_documents(texts[start:stop]), dtype=np.float32))
+    return parts[0] if len(parts) == 1 else np.vstack(parts)
 
 
 def section_outline(chunks: list[Chunk]) -> list[str]:

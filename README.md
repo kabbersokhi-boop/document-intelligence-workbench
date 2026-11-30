@@ -80,6 +80,7 @@ python scripts/eval_retrieval.py
 pytest                        # chunking, retrieval, citations, store
 pytest -m integration         # Docling on samples/services_agreement.pdf and the scan
 python scripts/eval_corpus.py     # Helios library, real embeddings, Groq
+python scripts/eval_long.py       # 100-page log and noisy scan, no model call
 ```
 
 Sample files:
@@ -91,8 +92,10 @@ Sample files:
 - `samples/corpus/helios_ops_runbook.pdf` is an operations runbook with a queue table.
 - `samples/corpus/helios_q3_report.pdf` is a quarterly site report.
 - `samples/corpus/docling_technical_report.pdf` is the Docling technical report, arXiv:2408.09869, kept as a real multi-page paper rather than another generated fixture.
+- `samples/corpus/helios_maintenance_log.pdf` is a 100-page text log. The seal-kit table is on page 40. Bearing lot BL-7741 is on page 97.
+- `samples/corpus/helios_field_sheet_scan.pdf` is a rotated, noisy, image-only sheet. OCR has to read offset 0.18 mm and stamp KX-9918.
 
-Regenerate the agreement with `python scripts/make_sample_pdf.py` and the Helios PDFs with `python scripts/make_corpus.py`. The paper is the upstream PDF.
+Regenerate the agreement with `python scripts/make_sample_pdf.py`, the Helios set with `python scripts/make_corpus.py`, and the long log plus field sheet with `python scripts/make_long_doc.py`. The paper is the upstream PDF.
 
 ## Example questions
 
@@ -116,8 +119,13 @@ On the Helios library, ask from **Library** mode:
 | Which clinic site had a no-show rate above 10 percent in Q3 2026? | `helios_q3_report.pdf`, **Denver**, **11.4%**. |
 | Which invoice number bills Helios for the HS-440-A sensor head, and who issued it? | The invoice, **INV-2026-1844**, **Northwind**, not the specification. |
 | What license is Docling released under, and which model does it use for table structure? | The technical report, **MIT**, **TableFormer**. |
+| What torque was applied to bearing lot BL-7741? | `helios_maintenance_log.pdf`, page **97**, **18.6 Nm**. |
+| What is the unit cost of seal kit SK-12? | The same log, page **40**, **44.20**. |
+| What offset was recorded for meter HX-17, and what is the calibration stamp? | `helios_field_sheet_scan.pdf`, **0.18 mm**, **KX-9918**. |
 
 For extract mode, use the "Key fields" preset. The fee table under the answer should show three rows, and field quotes should be marked verified.
+
+`scripts/eval_long.py` does not call Groq. On the local run it indexed all 100 log pages (102 chunks), retrieved bearing lot BL-7741 from page 97, retrieved seal kit SK-12 at 44.20 from page 40, and OCR-read 0.18 mm and stamp KX-9918 from the noisy field sheet.
 
 ## Model id
 
@@ -125,7 +133,11 @@ For extract mode, use the "Key fields" preset. The fee table under the answer sh
 
 ## Production controls in this repo
 
-- Groq calls time out (`DIW_GROQ_TIMEOUT`, default 60s), do not use the SDK's hidden retries, and retry only rate limits and 5xx. A 401 becomes "Groq rejected the API key" with the key redacted.
+- Uploads default to 120 pages and 100 MB. A file with a text layer skips OCR. Longer files are parsed in batches of 10 text pages or 4 OCR pages, and a failed batch is retried one page at a time.
+- Search widens the candidate pool as the chunk count grows, so a rare fact on a late page stays reachable.
+- A summary digest includes every chunk. Long files are reduced in batches, and the warning names the page range that was covered.
+- **Run class workflow** accepts a field only when its citation is real and its quote is in that chunk. The saved `workflow.json` records `pass`, `review`, or `fail`.
+- Groq calls time out (`DIW_GROQ_TIMEOUT`, default 60s), do not use the SDK's hidden retries, and retry only rate limits and 5xx. A rate limit waits for the server's own "try again" hint. A 401 becomes "Groq rejected the API key" with the key redacted.
 - Prompts and error strings are scrubbed for `gsk_…`, bearer tokens, and the configured key before they leave the process.
 - Questions and extract instructions are capped at 4000 characters. Uploads are capped at 30 MB and 30 pages.
 - Index writes are atomic. Document ids are hex only, so a path cannot escape `data/index`.

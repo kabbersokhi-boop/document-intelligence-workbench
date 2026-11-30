@@ -297,10 +297,22 @@ def _extract(workbench: Workbench, record, use_rerank: bool) -> None:
         except GenerationError as exc:
             st.error(str(exc))
             return
-        st.success(f"Saved workflow.json for {record.filename} ({payload['classification']}).")
+        decision = payload.get("decision", "review")
+        label = f"Workflow {decision} · {record.filename} · {payload['classification']}"
+        if decision == "pass":
+            st.success(label)
+        elif decision == "fail":
+            st.error(label)
+        else:
+            st.warning(label)
         st.markdown(payload["summary"])
-        if payload["fields"]:
-            st.dataframe(pd.DataFrame(payload["fields"]), hide_index=True)
+        if payload.get("accepted_fields"):
+            st.subheader("Accepted fields")
+            st.dataframe(pd.DataFrame(payload["accepted_fields"]), hide_index=True)
+        if payload.get("rejected_fields"):
+            st.subheader("Rejected fields")
+            st.caption("A field is rejected when its quote is missing from the cited chunk.")
+            st.dataframe(pd.DataFrame(payload["rejected_fields"]), hide_index=True)
         return
     if run_col.button("Run", type="primary", use_container_width=True):
         try:

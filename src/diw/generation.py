@@ -368,17 +368,20 @@ class GroundedGenerator:
         if not chunks:
             raise GenerationError("This document has no chunks to summarise.")
         focus = limit_text(focus, 4000, "Instruction") if focus.strip() else ""
-        packed, truncated = pack_chunks(chunks, self.context_chars, prefer_tables=True)
-        warnings = []
-        if truncated:
-            warnings.append(
-                f"Summary context included {len(packed)} of {len(chunks)} chunks, with tables kept first."
-            )
-        if len(packed) == len(chunks) or not truncated:
-            result = self._summarise_once(packed, filename=filename, focus=focus)
+        batches = pack_digests(chunks, self.context_chars)
+        first_page = min(chunk.page_start for chunk in chunks)
+        last_page = max(chunk.page_end for chunk in chunks)
+        warnings = [
+            f"Summary digest covers all {len(chunks)} chunks, pages {first_page}–{last_page}."
+        ]
+        if len(batches) == 1:
+            result = self._summarise_digests(batches[0], filename=filename, focus=focus)
         else:
-            result = self._summarise_sections(chunks, filename=filename, focus=focus)
-            warnings.append("Long document: summarised by section, then combined.")
+            partials = [
+                self._summarise_digests(batch, filename=filename, focus=focus).summary for batch in batches
+            ]
+            result = self._reduce_summaries(partials, chunks, filename=filename, focus=focus)
+            warnings.append(f"Long document: {len(batches)} digest batches were combined. No chunk was dropped.")
         result.warnings = warnings + result.warnings
         result.chunks_total = len(chunks)
         return result
@@ -387,7 +390,8 @@ class GroundedGenerator:
         instruction = limit_text(instruction, 4000, "Instruction") or "Extract the key facts a reviewer would check."
         # Retrieved hits first, then any table the retriever missed, inside the char budget.
         ordered = _merge_hits_and_tables(hits, chunks)
-        packed, truncated = pack_chunks(ordered, self.context_chars, prefer_tables=True)
+        # Hits stay ahead of extra tables so a long file cannot bury the retrieved page.
+        packed, truncated = pack_chunks(ordered, self.context_chars, prefer_tables=False)
         warnings = []
         if truncated:
             warnings.append(f"Extraction used {len(packed)} of {len(chunks)} chunks.")
@@ -466,6 +470,63 @@ class GroundedGenerator:
             summary=text,
             fields=[],
             tables=tables_from_chunks(chunks),
+            citations=citations,
+            warnings=warnings,
+            model=getattr(self.llm, "last_model", ""),
+            chunks_used=len(chunks),
+            chunks_total=len(chunks),
+        )
+
+    def _summarise_digests(self, chunks: list[Chunk], *, filename: str, focus: str) -> ExtractResult:
+        sources = "\n\n".join(chunk_digest(chunk) for chunk in chunks)
+        focus_line = f"\nFocus: {focus.strip()}" if focus.strip() else ""
+        raw = self.llm.complete(
+            [
+                {"role": "system", "content": _SUMMARY_SYSTEM},
+                {"role": "user", "content": f"Document: {filename}{focus_line}\n\nSources:\n{sources}"},
+            ],
+            temperature=0.2,
+            max_tokens=1400,
+        )
+        text, citations, unknown = resolve_citations(raw, [Hit(chunk, 0.0, None, None) for chunk in chunks])
+        warnings = []
+        if unknown:
+            warnings.append("Dropped citations that were not in the summary context: " + ", ".join(unknown))
+        return ExtractResult(
+            summary=text,
+            fields=[],
+            tables=tables_from_chunks(chunks),
+            citations=citations,
+            warnings=warnings,
+            model=getattr(self.llm, "last_model", ""),
+            chunks_used=len(chunks),
+            chunks_total=len(chunks),
+        )
+
+    def _reduce_summaries(self, partials: list[str], chunks: list[Chunk], *, filename: str, focus: str) -> ExtractResult:
+        focus_line = f"\nFocus: {focus.strip()}" if focus.strip() else ""
+        combined = self.llm.complete(
+            [
+                {"role": "system", "content": _SUMMARY_SYSTEM},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Document: {filename}{focus_line}\nCombine these section summaries. "
+                        "Keep their citation ids. Do not add facts.\n\n" + "\n\n".join(partials)
+                    ),
+                },
+            ],
+            temperature=0.2,
+            max_tokens=1400,
+        )
+        text, citations, unknown = resolve_citations(combined, [Hit(chunk, 0.0, None, None) for chunk in chunks])
+        warnings = []
+        if unknown:
+            warnings.append("Dropped citations that were not in the summary context: " + ", ".join(unknown))
+        return ExtractResult(
+            summary=text,
+            fields=[],
+            tables=tables_from_chunks([chunk for chunk in chunks if chunk.kind == "table"][:12]),
             citations=citations,
             warnings=warnings,
             model=getattr(self.llm, "last_model", ""),
@@ -596,6 +657,53 @@ def parse_json_object(text: str) -> dict:
     return data
 
 
+def chunk_digest(chunk: Chunk) -> str:
+    """A short, complete-enough view of one chunk for a long-document summary.
+
+    Tables keep their header and up to twelve rows. Long prose keeps the start
+    and the end, which is where a late-page fact usually sits inside a window.
+    """
+
+    pages = f"p.{chunk.page_start}" if chunk.page_start == chunk.page_end else f"p.{chunk.page_start}–{chunk.page_end}"
+    header = f"[{chunk.chunk_id}] {pages} | {chunk.section_label} | {chunk.kind}"
+    if chunk.kind == "table" and chunk.table_columns and chunk.table_rows:
+        rows = chunk.table_rows
+        shown = rows if len(rows) <= 12 else rows[:8] + rows[-2:]
+        from diw.textutil import markdown_table
+
+        body = markdown_table(chunk.table_columns, shown)
+        if len(rows) > 12:
+            body += f"\n({len(rows) - len(shown)} middle rows omitted from the digest.)"
+        return f"{header}\n{body}"
+    return f"{header}\n{_cover_text(chunk.text)}"
+
+
+def _cover_text(text: str, limit: int = 700) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    head = cleaned[:420].rsplit(" ", 1)[0]
+    tail = cleaned[-220:].split(" ", 1)[-1]
+    return f"{head} … {tail}"
+
+
+def pack_digests(chunks: list[Chunk], max_chars: int) -> list[list[Chunk]]:
+    batches: list[list[Chunk]] = []
+    current: list[Chunk] = []
+    size = 0
+    for chunk in chunks:
+        needed = len(chunk_digest(chunk)) + 2
+        if current and size + needed > max_chars:
+            batches.append(current)
+            current = []
+            size = 0
+        current.append(chunk)
+        size += needed
+    if current:
+        batches.append(current)
+    return batches or [[]]
+
+
 def pack_chunks(chunks: list[Chunk], max_chars: int, *, prefer_tables: bool) -> tuple[list[Chunk], bool]:
     """Select chunks in a stable order until the character budget is spent.
 
@@ -697,6 +805,8 @@ def _merge_hits_and_tables(hits: list[Hit], chunks: list[Chunk]) -> list[Chunk]:
         if chunk.kind == "table" and chunk.chunk_id not in seen:
             ordered.append(chunk)
             seen.add(chunk.chunk_id)
+            if sum(1 for item in ordered if item.kind == "table" and item.chunk_id not in {hit.chunk.chunk_id for hit in hits}) >= 6:
+                break
     return ordered
 
 

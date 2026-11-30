@@ -35,3 +35,49 @@ INSTRUCTIONS: dict[str, str] = {
 
 def instruction_for(classification: str) -> str:
     return INSTRUCTIONS.get(classification, INSTRUCTIONS["other"])
+
+
+def decide_fields(fields: list[dict], summary: str) -> dict:
+    """Accept a field only when its citation is real and its quote is in that chunk.
+
+    `pass` means every field was accepted. `review` means the summary or some
+    fields survived and at least one field was rejected. `fail` means nothing
+    grounded remains.
+    """
+
+    accepted: list[dict] = []
+    rejected: list[dict] = []
+    for field in fields:
+        quote = str(field.get("quote") or "").strip()
+        grounded = bool(field.get("grounded"))
+        verified = bool(field.get("quote_verified"))
+        if grounded and (verified or not quote):
+            accepted.append(field)
+            continue
+        if quote and not verified:
+            reason = "The quote was not found in the cited chunk."
+        elif not field.get("citation_ids"):
+            reason = "The field had no citation in the retrieved chunks."
+        else:
+            reason = "The field was not grounded in a retrieved chunk."
+        rejected.append({**field, "reason": reason})
+    cited_summary = "[" in summary and "]" in summary
+    if accepted and not rejected:
+        decision = "pass"
+    elif accepted or cited_summary:
+        decision = "review"
+    else:
+        decision = "fail"
+    notes = []
+    if rejected:
+        notes.append(
+            f"Workflow {decision}: rejected {len(rejected)} field{'s' if len(rejected) != 1 else ''}."
+        )
+    else:
+        notes.append(f"Workflow {decision}: {len(accepted)} field{'s' if len(accepted) != 1 else ''} accepted.")
+    return {
+        "decision": decision,
+        "accepted_fields": accepted,
+        "rejected_fields": rejected,
+        "notes": notes,
+    }

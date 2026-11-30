@@ -26,8 +26,14 @@ class DocumentIndex:
         self.bm25 = build_bm25(record.chunks)
         self.retriever = HybridRetriever()
 
-    def search(self, query: str, embedder, reranker=None) -> list[Hit]:
-        hits = self.retriever.search(
+    def search(self, query: str, embedder, reranker=None, *, k: int | None = None, candidates: int | None = None) -> list[Hit]:
+        retriever = self.retriever
+        if k is not None or candidates is not None:
+            retriever = HybridRetriever(
+                k=k if k is not None else self.retriever.k,
+                candidates=candidates if candidates is not None else self.retriever.candidates,
+            )
+        hits = retriever.search(
             query,
             self.record.chunks,
             self.embeddings,

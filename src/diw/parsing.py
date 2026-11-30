@@ -68,33 +68,50 @@ class DoclingParser:
                 f"This PDF has {page_count} pages. Only the first {self.max_pages} were processed."
             )
 
+        use_ocr = self.ocr
+        if use_ocr and text_layer_is_rich(path, limited):
+            use_ocr = False
+            warnings.append(
+                "This PDF has a text layer, so OCR was turned off. Image-only pages inside a mixed file can be missed."
+            )
+        self._active_ocr = use_ocr
+        self._converter = None
+        batch = 4 if use_ocr else 10
+        # One converter is reused. The timeout has to cover the largest batch.
+        self.page_timeout_s = (150 if use_ocr else 45) * batch
+
         status(f"Parsing {path.name} with Docling ({limited} page{'s' if limited != 1 else ''})")
-        try:
-            result = self._convert(path, (1, limited) if limited != page_count or limited > 1 else None)
-            doc_warnings: list[str] = []
-            blocks, figures = blocks_from_document(result.document, doc_warnings)
-            partial = _partial_warning(result)
-            if partial:
-                warnings.append(partial)
-            warnings.extend(doc_warnings)
-            if _alphanumeric(blocks) < 40:
-                warnings.append("Full-document parse returned almost no text. Retrying page by page.")
-                page_blocks, page_warnings, failed, figures = self._parse_pages(path, limited, status)
-                warnings.extend(page_warnings)
-                if _alphanumeric(page_blocks) > _alphanumeric(blocks):
-                    blocks = page_blocks
+        if limited > 12:
+            warnings.append(f"Long file: parsing in batches of {batch} pages.")
+            blocks, page_warnings, failed, figures = self._parse_windows(path, limited, batch, status)
+            warnings.extend(page_warnings)
+        else:
+            try:
+                result = self._convert(path, (1, limited) if limited != page_count or limited > 1 else None)
+                doc_warnings: list[str] = []
+                blocks, figures = blocks_from_document(result.document, doc_warnings)
+                partial = _partial_warning(result)
+                if partial:
+                    warnings.append(partial)
+                warnings.extend(doc_warnings)
+                if _alphanumeric(blocks) < 40:
+                    warnings.append("Full-document parse returned almost no text. Retrying page by page.")
+                    page_blocks, page_warnings, failed, figures = self._parse_pages(path, 1, limited, status)
+                    warnings.extend(page_warnings)
+                    if _alphanumeric(page_blocks) > _alphanumeric(blocks):
+                        blocks = page_blocks
+                    else:
+                        failed = []
                 else:
                     failed = []
-            else:
-                failed = []
-        except DocumentParseError:
-            raise
-        except Exception as exc:
-            warnings.append(
-                f"Full-document parse failed ({type(exc).__name__}: {exc}). Falling back to page-level processing."
-            )
-            blocks, page_warnings, failed, figures = self._parse_pages(path, limited, status)
-            warnings.extend(page_warnings)
+            except DocumentParseError:
+                raise
+            except Exception as exc:
+                warnings.append(
+                    f"Full-document parse failed ({type(exc).__name__}: {exc}). Falling back to page-level processing."
+                )
+                blocks, page_warnings, failed, figures = self._parse_pages(path, 1, limited, status)
+                warnings.extend(page_warnings)
 
         warnings.extend(_difficulty_notes(blocks, limited, failed))
         if not blocks:
@@ -107,13 +124,49 @@ class DoclingParser:
             figures_skipped=figures,
         )
 
-    def _parse_pages(self, path: Path, pages: int, status) -> tuple[list[ParsedBlock], list[str], list[int], int]:
+    def _parse_windows(
+        self, path: Path, pages: int, batch: int, status
+    ) -> tuple[list[ParsedBlock], list[str], list[int], int]:
         blocks: list[ParsedBlock] = []
         warnings: list[str] = []
         failed: list[int] = []
         figures = 0
-        for number in range(1, pages + 1):
-            status(f"Parsing page {number} of {pages}")
+        start = 1
+        while start <= pages:
+            end = min(pages, start + batch - 1)
+            status(f"Parsing pages {start}–{end} of {pages}")
+            try:
+                result = self._convert(path, (start, end))
+                page_warnings: list[str] = []
+                window, page_figures = blocks_from_document(result.document, page_warnings)
+                align_pages(window, start, end)
+                if _alphanumeric(window) < 20 and (end > start):
+                    raise RuntimeError("batch returned almost no text")
+                figures += page_figures
+                blocks.extend(window)
+                for note in page_warnings:
+                    warnings.append(f"Pages {start}–{end}: {note}")
+            except Exception as exc:
+                warnings.append(
+                    f"Pages {start}–{end} failed as a batch ({type(exc).__name__}: {exc}). Retrying one page at a time."
+                )
+                page_blocks, page_warnings, page_failed, page_figures = self._parse_pages(path, start, end, status)
+                blocks.extend(page_blocks)
+                warnings.extend(page_warnings)
+                failed.extend(page_failed)
+                figures += page_figures
+            start = end + 1
+        return blocks, warnings, failed, figures
+
+    def _parse_pages(
+        self, path: Path, first: int, last: int, status
+    ) -> tuple[list[ParsedBlock], list[str], list[int], int]:
+        blocks: list[ParsedBlock] = []
+        warnings: list[str] = []
+        failed: list[int] = []
+        figures = 0
+        for number in range(first, last + 1):
+            status(f"Parsing page {number} of {last}")
             try:
                 result = self._convert(path, (number, number))
                 page_warnings: list[str] = []
@@ -152,7 +205,7 @@ class DoclingParser:
             ) from exc
 
         options = PdfPipelineOptions()
-        options.do_ocr = self.ocr
+        options.do_ocr = getattr(self, "_active_ocr", self.ocr)
         options.do_table_structure = True
         table_options = TableStructureOptions(do_cell_matching=True)
         try:
@@ -336,11 +389,71 @@ def _page_size(document, page_no: int) -> tuple[float, float] | None:
     return width, height
 
 
+def align_pages(blocks: list[ParsedBlock], start: int, end: int) -> None:
+    """Put batch output back on the PDF's real page numbers.
+
+    A page range sometimes comes back numbered from 1. A range that already
+    uses the original page numbers is left alone.
+    """
+
+    if not blocks:
+        return
+    observed = [block.page for block in blocks if block.page]
+    span = end - start + 1
+    if not observed:
+        for block in blocks:
+            block.page = start
+        return
+    if max(observed) <= span and min(observed) >= 1 and start > 1:
+        shift = start - 1
+        for block in blocks:
+            block.page += shift
+            for box in block.boxes or []:
+                if isinstance(box, dict) and "page" in box:
+                    box["page"] = int(box["page"]) + shift
+
+
+def text_layer_is_rich(path: Path, page_count: int) -> bool:
+    """True when sampled pages already contain a real text layer."""
+
+    import pypdfium2 as pdfium
+
+    picks = sample_pages(page_count)
+    pdf = pdfium.PdfDocument(str(path))
+    counts: list[int] = []
+    try:
+        for number in picks:
+            page = pdf[number - 1]
+            text_page = page.get_textpage()
+            try:
+                text = text_page.get_text_bounded() or ""
+            finally:
+                text_page.close()
+                page.close()
+            counts.append(sum(character.isalnum() for character in text))
+    finally:
+        pdf.close()
+    if not counts:
+        return False
+    counts.sort()
+    return counts[len(counts) // 2] >= 80
+
+
+def sample_pages(page_count: int) -> list[int]:
+    if page_count <= 6:
+        return list(range(1, page_count + 1))
+    picks = {1, page_count, max(1, page_count // 2), max(1, page_count // 4), max(1, (3 * page_count) // 4)}
+    return sorted(number for number in picks if 1 <= number <= page_count)
+
+
 def _force_page(blocks: list[ParsedBlock], number: int) -> None:
     pages = {block.page for block in blocks}
     if pages == {1} and number != 1:
         for block in blocks:
             block.page = number
+            for box in block.boxes or []:
+                if isinstance(box, dict) and box.get("page") == 1:
+                    box["page"] = number
 
 
 def _partial_warning(result) -> str:
