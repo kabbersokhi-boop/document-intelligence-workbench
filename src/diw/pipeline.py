@@ -1,0 +1,202 @@
+"""Ingest: parse, classify, chunk, embed, persist.
+
+Search and generation stay outside this class's parsing path so a missing
+API key still lets you index a document and inspect chunks.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import numpy as np
+
+from diw.chunking import chunk_blocks
+from diw.classify import classify_blocks
+from diw.config import Settings, load_settings
+from diw.generation import GenerationError, GroundedGenerator, build_llm
+from diw.parsing import DoclingParser, DocumentParseError, ParseResult
+from diw.retrieval import CrossEncoderReranker, SentenceTransformerEmbedder
+from diw.store import DocumentIndex, Workspace
+from diw.types import Chunk, DocumentRecord, ParsedBlock
+
+
+class Workbench:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        parser: DoclingParser | None = None,
+        embedder=None,
+        reranker=None,
+        llm=None,
+    ) -> None:
+        self.settings = settings or load_settings()
+        self.settings.upload_dir.mkdir(parents=True, exist_ok=True)
+        self.workspace = Workspace(self.settings.index_dir)
+        self.parser = parser or DoclingParser(ocr=self.settings.ocr, max_pages=self.settings.max_pages)
+        self.embedder = embedder if embedder is not None else SentenceTransformerEmbedder(self.settings.embed_model)
+        if reranker is not None:
+            self.reranker = reranker
+        elif self.settings.rerank:
+            self.reranker = CrossEncoderReranker(self.settings.rerank_model)
+        else:
+            self.reranker = None
+        self._llm = llm
+        self.indexes: dict[str, DocumentIndex] = {}
+        for index in self.workspace.load_all():
+            self.indexes[index.record.doc_id] = index
+
+    def ingest(self, path: Path, filename: str, on_status=None, ocr: bool | None = None) -> DocumentRecord:
+        status = on_status or (lambda _message: None)
+        path = Path(path)
+        data = path.read_bytes()
+        limit = self.settings.max_upload_mb * 1024 * 1024
+        if len(data) > limit:
+            raise DocumentParseError(
+                f"This file is larger than {self.settings.max_upload_mb} MB. Split it, or raise DIW_MAX_UPLOAD_MB."
+            )
+        digest = hashlib.sha256(data).hexdigest()
+        existing = self.workspace.find_sha(digest)
+        if existing is not None:
+            status("This file is already indexed.")
+            if existing.doc_id not in self.indexes:
+                self.indexes[existing.doc_id] = self.workspace.load(existing.doc_id)
+            return existing
+
+        parser = self.parser
+        if ocr is not None and ocr != getattr(self.parser, "ocr", ocr):
+            parser = DoclingParser(ocr=ocr, max_pages=self.settings.max_pages)
+        parsed = parser.parse(path, on_status=status)
+        doc_id = uuid4().hex[:12]
+        target = self.settings.upload_dir / f"{doc_id}.pdf"
+        shutil.copyfile(path, target)
+        return self._index_parsed(
+            parsed,
+            doc_id=doc_id,
+            filename=Path(filename).name,
+            digest=digest,
+            on_status=status,
+        )
+
+    def index_parsed(
+        self,
+        blocks: list[ParsedBlock],
+        *,
+        filename: str,
+        page_count: int,
+        warnings: list[str] | None = None,
+        pages_failed: list[int] | None = None,
+        sha256: str = "",
+        on_status=None,
+    ) -> DocumentRecord:
+        """Index parser output directly. Tests use this to skip Docling."""
+
+        parsed = ParseResult(
+            blocks=blocks,
+            page_count=page_count,
+            pages_failed=list(pages_failed or []),
+            warnings=list(warnings or []),
+        )
+        return self._index_parsed(
+            parsed,
+            doc_id=uuid4().hex[:12],
+            filename=filename,
+            digest=sha256 or uuid4().hex,
+            on_status=on_status,
+        )
+
+    def _index_parsed(self, parsed: ParseResult, *, doc_id: str, filename: str, digest: str, on_status) -> DocumentRecord:
+        status = on_status or (lambda _message: None)
+        status("Classifying and chunking")
+        label, reason = classify_blocks(parsed.blocks)
+        chunks = chunk_blocks(parsed.blocks)
+        status(f"Embedding {len(chunks)} chunk{'s' if len(chunks) != 1 else ''}")
+        if chunks:
+            embeddings = self.embedder.embed_documents([chunk.embed_text for chunk in chunks])
+        else:
+            embeddings = np.zeros((0, 1), dtype=np.float32)
+        record = DocumentRecord(
+            doc_id=doc_id,
+            filename=filename,
+            sha256=digest,
+            classification=label,
+            classification_reason=reason,
+            page_count=parsed.page_count,
+            warnings=list(parsed.warnings),
+            created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            chunks=chunks,
+            embed_model=getattr(self.embedder, "model_name", "custom"),
+            pages_failed=list(parsed.pages_failed),
+        )
+        self.workspace.save(record, embeddings)
+        self.indexes[doc_id] = self.workspace.load(doc_id)
+        status("Index ready")
+        return record
+
+    def list_documents(self) -> list[DocumentRecord]:
+        return [self.indexes[key].record for key in self.indexes]
+
+    def get(self, doc_id: str) -> DocumentIndex:
+        if doc_id not in self.indexes:
+            raise KeyError(doc_id)
+        return self.indexes[doc_id]
+
+    def delete(self, doc_id: str) -> None:
+        self.workspace.delete(doc_id)
+        self.indexes.pop(doc_id, None)
+        upload = self.settings.upload_dir / f"{doc_id}.pdf"
+        if upload.exists():
+            upload.unlink()
+
+    def search(self, doc_id: str, query: str, *, use_rerank: bool = True):
+        reranker = self.reranker if use_rerank else None
+        return self.get(doc_id).search(query, self.embedder, reranker)
+
+    def ask(self, doc_id: str, question: str, history: list[dict] | None = None, *, use_rerank: bool = True):
+        index = self.get(doc_id)
+        hits = self.search(doc_id, question, use_rerank=use_rerank)
+        result = self.generator().answer(
+            question,
+            hits,
+            filename=index.record.filename,
+            history=history,
+        )
+        reason = getattr(self.reranker, "disabled_reason", "") if use_rerank else ""
+        if reason:
+            result.warnings.append(f"Reranking was skipped ({reason}). Results are still fused BM25 and dense ranks.")
+        return result
+
+    def summarise(self, doc_id: str, focus: str = ""):
+        index = self.get(doc_id)
+        return self.generator().summarise(index.record.chunks, filename=index.record.filename, focus=focus)
+
+    def extract(self, doc_id: str, instruction: str, *, use_rerank: bool = True):
+        index = self.get(doc_id)
+        hits = self.search(doc_id, instruction or index.record.filename, use_rerank=use_rerank)
+        return self.generator().extract(
+            index.record.chunks,
+            instruction,
+            filename=index.record.filename,
+            hits=hits,
+        )
+
+    def generator(self) -> GroundedGenerator:
+        if self._llm is None:
+            self._llm = build_llm(self.settings)
+        return GroundedGenerator(self._llm, context_chars=self.settings.context_chars)
+
+
+def section_outline(chunks: list[Chunk]) -> list[str]:
+    seen: list[str] = []
+    for chunk in chunks:
+        label = chunk.section_label
+        if label not in seen:
+            seen.append(label)
+    return seen
+
+
+__all__ = ["Workbench", "DocumentParseError", "GenerationError", "section_outline"]

@@ -1,0 +1,134 @@
+"""Shared records. These types are the contract between stages."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
+
+
+BlockKind = Literal["heading", "text", "list", "table", "caption"]
+ChunkKind = Literal["text", "table"]
+
+
+@dataclass
+class ParsedBlock:
+    """One reading-order element from the parser, before chunking."""
+
+    kind: BlockKind
+    text: str
+    page: int
+    level: int = 1
+    table_columns: list[str] | None = None
+    table_rows: list[list[str]] | None = None
+    table_markdown: str | None = None
+
+
+@dataclass
+class Chunk:
+    """Retrieval unit. Tables are never split mid-row."""
+
+    chunk_id: str
+    kind: ChunkKind
+    text: str
+    page_start: int
+    page_end: int
+    section_path: list[str]
+    embed_text: str
+    table_columns: list[str] | None = None
+    table_rows: list[list[str]] | None = None
+    table_part: int | None = None
+    table_parts: int | None = None
+
+    @property
+    def section_label(self) -> str:
+        return " › ".join(self.section_path) if self.section_path else "Document"
+
+    def prompt_block(self) -> str:
+        pages = f"p.{self.page_start}" if self.page_start == self.page_end else f"p.{self.page_start}–{self.page_end}"
+        part = ""
+        if self.table_part and self.table_parts and self.table_parts > 1:
+            part = f" | table part {self.table_part}/{self.table_parts}"
+        header = f"[{self.chunk_id}] {pages} | section: {self.section_label} | type: {self.kind}{part}"
+        return f"{header}\n{self.text}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Chunk:
+        known = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
+        return cls(**{k: v for k, v in data.items() if k in known})
+
+
+@dataclass
+class DocumentRecord:
+    doc_id: str
+    filename: str
+    sha256: str
+    classification: str
+    classification_reason: str
+    page_count: int
+    warnings: list[str]
+    created_at: str
+    chunks: list[Chunk]
+    embed_model: str
+    pages_failed: list[int] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["schema"] = 1
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DocumentRecord:
+        chunks = [Chunk.from_dict(item) for item in data.get("chunks", [])]
+        return cls(
+            doc_id=data["doc_id"],
+            filename=data["filename"],
+            sha256=data["sha256"],
+            classification=data.get("classification", "other"),
+            classification_reason=data.get("classification_reason", ""),
+            page_count=int(data.get("page_count") or 0),
+            warnings=list(data.get("warnings") or []),
+            created_at=data.get("created_at", ""),
+            chunks=chunks,
+            embed_model=data.get("embed_model", ""),
+            pages_failed=[int(p) for p in data.get("pages_failed") or []],
+        )
+
+
+@dataclass
+class Hit:
+    chunk: Chunk
+    score: float
+    dense_rank: int | None
+    bm25_rank: int | None
+    rerank_score: float | None = None
+
+
+@dataclass
+class Citation:
+    chunk_id: str
+    page_start: int
+    page_end: int
+    section: str
+    kind: str
+    excerpt: str
+    table_columns: list[str] | None = None
+    table_rows: list[list[str]] | None = None
+
+    @classmethod
+    def from_chunk(cls, chunk: Chunk) -> Citation:
+        excerpt = chunk.text.strip()
+        if len(excerpt) > 420:
+            excerpt = excerpt[:420].rstrip() + "…"
+        return cls(
+            chunk_id=chunk.chunk_id,
+            page_start=chunk.page_start,
+            page_end=chunk.page_end,
+            section=chunk.section_label,
+            kind=chunk.kind,
+            excerpt=excerpt,
+            table_columns=chunk.table_columns,
+            table_rows=chunk.table_rows,
+        )
