@@ -76,11 +76,15 @@ def main() -> None:
 
     with st.sidebar:
         st.header("Documents")
+        scope = st.radio("Ask", ["This document", "Library"], horizontal=True)
         ocr = st.toggle("OCR scanned pages", value=workbench.settings.ocr)
         use_rerank = st.toggle("Rerank the retrieved chunks", value=workbench.settings.rerank)
         upload = st.file_uploader("PDF", type=["pdf"], label_visibility="collapsed")
         if upload is not None and st.button("Index document", type="primary", use_container_width=True):
             _index_upload(workbench, upload, ocr)
+        if st.button("Index the Helios library", use_container_width=True):
+            _index_corpus(workbench)
+            st.rerun()
         records = sorted(workbench.list_documents(), key=lambda item: item.created_at, reverse=True)
         if not records:
             st.info("Index a PDF to start. A sample agreement is in samples/.")
@@ -121,10 +125,18 @@ def main() -> None:
             if st.button("Index the sample agreement", type="primary"):
                 _index_path(workbench, sample, sample.name, ocr=False)
                 st.rerun()
+            if st.button("Index the Helios library"):
+                _index_corpus(workbench)
+                st.rerun()
             st.caption("Or upload any PDF from the sidebar. Indexing stays on this machine.")
         return
 
-    record = workbench.get(selected).record
+    if scope == "This document":
+        st.session_state["viewer_id"] = selected
+    viewer_id = st.session_state.get("viewer_id") or selected
+    if viewer_id not in {item.doc_id for item in records}:
+        viewer_id = selected
+    record = workbench.get(viewer_id).record
     focus_id = st.session_state.get(f"focus:{record.doc_id}")
     focus = next((chunk for chunk in record.chunks if chunk.chunk_id == focus_id), None)
     page_key = f"page:{record.doc_id}"
@@ -152,9 +164,15 @@ def main() -> None:
             st.caption(" · ".join(outline[:8]))
         chat_tab, extract_tab, chunks_tab = st.tabs(["Chat", "Extract / Summarise", "Chunks"])
         with chat_tab:
-            _chat(workbench, record, use_rerank)
+            if scope == "Library":
+                st.caption("Library search fuses every indexed document. Show on page opens the file that was cited.")
+                _chat_library(workbench, use_rerank)
+            else:
+                _chat(workbench, workbench.get(selected).record, use_rerank)
         with extract_tab:
-            _extract(workbench, record, use_rerank)
+            active = workbench.get(selected).record
+            st.caption(f"Extraction runs on {active.filename}, the document selected in the sidebar.")
+            _extract(workbench, active, use_rerank)
         with chunks_tab:
             _chunks(record)
 
@@ -176,6 +194,21 @@ def _index_path(workbench: Workbench, path: Path, filename: str, *, ocr: bool) -
         record = workbench.ingest(path, filename, on_status=status.write, ocr=ocr)
         status.update(label=f"Indexed {record.filename}", state="complete")
     st.session_state["doc_id"] = record.doc_id
+
+
+def _index_corpus(workbench: Workbench) -> None:
+    folder = ROOT / "samples" / "corpus"
+    files = [
+        ("helios_parts_spec.pdf", False),
+        ("helios_ops_runbook.pdf", False),
+        ("helios_q3_report.pdf", False),
+        ("docling_technical_report.pdf", False),
+        ("helios_invoice_scan.pdf", True),
+    ]
+    for name, scan in files:
+        path = folder / name
+        if path.is_file():
+            _index_path(workbench, path, name, ocr=scan)
 
 
 def _index_upload(workbench: Workbench, upload, ocr: bool) -> None:
@@ -221,6 +254,34 @@ def _chat(workbench: Workbench, record, use_rerank: bool) -> None:
         history.append({"role": "assistant", "content": result.text, **payload})
 
 
+def _chat_library(workbench: Workbench, use_rerank: bool) -> None:
+    store = st.session_state.setdefault("chats", {})
+    history = store.setdefault("__library__", [])
+    for index, message in enumerate(history):
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+            if message["role"] == "assistant":
+                _render_answer_meta(message, None, f"lib-{index}")
+    question = st.chat_input("Ask across the indexed documents", key="library-question")
+    if not question:
+        return
+    history.append({"role": "user", "content": question})
+    with st.chat_message("user"):
+        st.markdown(question)
+    with st.chat_message("assistant"):
+        try:
+            prior = [{"role": item["role"], "content": item["content"]} for item in history[:-1]]
+            result = workbench.ask_library(question, prior, use_rerank=use_rerank)
+        except GenerationError as exc:
+            st.error(str(exc))
+            history.pop()
+            return
+        st.markdown(result.text)
+        payload = _result_payload(result)
+        _render_answer_meta(payload, None, "lib-live")
+        history.append({"role": "assistant", "content": result.text, **payload})
+
+
 def _extract(workbench: Workbench, record, use_rerank: bool) -> None:
     doc_id = record.doc_id
     mode = st.radio("Mode", ["Summarise", "Structured fields"], horizontal=True)
@@ -228,7 +289,20 @@ def _extract(workbench: Workbench, record, use_rerank: bool) -> None:
     default = "" if preset == "Custom" else PRESETS[preset]
     instruction = st.text_area("Instruction", value=default, height=90)
     token = f"{doc_id}:{mode}:{instruction}"
-    if st.button("Run", type="primary"):
+    run_col, flow_col = st.columns(2)
+    if flow_col.button("Run class workflow", use_container_width=True):
+        try:
+            with st.spinner(f"Workflow for {record.classification}"):
+                payload = workbench.run_workflow(doc_id, use_rerank=use_rerank)
+        except GenerationError as exc:
+            st.error(str(exc))
+            return
+        st.success(f"Saved workflow.json for {record.filename} ({payload['classification']}).")
+        st.markdown(payload["summary"])
+        if payload["fields"]:
+            st.dataframe(pd.DataFrame(payload["fields"]), hide_index=True)
+        return
+    if run_col.button("Run", type="primary", use_container_width=True):
         try:
             with st.spinner("Reading the indexed chunks"):
                 if mode == "Summarise":
@@ -298,7 +372,10 @@ def _result_payload(result) -> dict:
         "warnings": list(getattr(result, "warnings", []) or []),
         "hits": [
             {
-                "id": hit.chunk.chunk_id,
+                "id": hit.cite_id or hit.chunk.chunk_id,
+                "chunk_id": hit.chunk.chunk_id,
+                "doc_id": hit.doc_id,
+                "filename": hit.filename,
                 "page": hit.chunk.page_start,
                 "section": hit.chunk.section_label,
                 "kind": hit.chunk.kind,
@@ -316,6 +393,9 @@ def _result_payload(result) -> dict:
 def _citation_dict(citation) -> dict:
     return {
         "chunk_id": citation.chunk_id,
+        "cite_id": citation.cite_id,
+        "doc_id": citation.doc_id,
+        "filename": citation.filename,
         "page_start": citation.page_start,
         "page_end": citation.page_end,
         "section": citation.section,
@@ -327,8 +407,13 @@ def _citation_dict(citation) -> dict:
 
 
 def _focus(record, chunk_id: str, page: int) -> None:
-    st.session_state[f"focus:{record.doc_id}"] = chunk_id
-    st.session_state[f"page:{record.doc_id}"] = int(page)
+    _focus_doc(record.doc_id, chunk_id, page)
+
+
+def _focus_doc(doc_id: str, chunk_id: str, page: int) -> None:
+    st.session_state["viewer_id"] = doc_id
+    st.session_state[f"focus:{doc_id}"] = chunk_id
+    st.session_state[f"page:{doc_id}"] = int(page)
     st.rerun()
 
 
@@ -356,8 +441,10 @@ def _render_answer_meta(message: dict, record, key_prefix: str) -> None:
                     ranks.append(f"dense #{hit['dense_rank']}")
                 if hit.get("rerank_score") is not None:
                     ranks.append(f"rerank {hit['rerank_score']}")
+                file_bit = f"{hit['filename']} · " if hit.get("filename") else ""
                 st.markdown(
-                    f"`{hit['id']}` · p.{hit['page']} · {hit['kind']} · {hit['section']} · " + ", ".join(ranks)
+                    f"`{hit['id']}` · {file_bit}p.{hit['page']} · {hit['kind']} · {hit['section']} · "
+                    + ", ".join(ranks)
                 )
                 st.write(hit["excerpt"])
 
@@ -368,19 +455,25 @@ def _citation_cards(citations, record, key_prefix: str) -> None:
         page_end = citation["page_end"] if isinstance(citation, dict) else citation.page_end
         page_label = f"p.{pages}" if pages == page_end else f"p.{pages}–{page_end}"
         chunk_id = citation["chunk_id"] if isinstance(citation, dict) else citation.chunk_id
+        cite_id = (citation.get("cite_id") if isinstance(citation, dict) else citation.cite_id) or chunk_id
+        doc_id = (citation.get("doc_id") if isinstance(citation, dict) else citation.doc_id) or (
+            record.doc_id if record is not None else ""
+        )
+        filename = (citation.get("filename") if isinstance(citation, dict) else citation.filename) or ""
         section = citation["section"] if isinstance(citation, dict) else citation.section
         kind = citation["kind"] if isinstance(citation, dict) else citation.kind
         excerpt = citation["excerpt"] if isinstance(citation, dict) else citation.excerpt
         columns = citation["table_columns"] if isinstance(citation, dict) else citation.table_columns
         rows = citation["table_rows"] if isinstance(citation, dict) else citation.table_rows
+        file_bit = f"{filename} · " if filename else ""
         with st.container(border=True):
-            st.markdown(f"`{chunk_id}` · {page_label} · {kind} · {section}")
+            st.markdown(f"`{cite_id}` · {file_bit}{page_label} · {kind} · {section}")
             if columns and rows:
                 st.dataframe(pd.DataFrame(rows, columns=columns), hide_index=True)
             else:
                 st.write(excerpt)
-            if st.button("Show on page", key=f"{key_prefix}-{chunk_id}-{index}"):
-                _focus(record, chunk_id, pages)
+            if doc_id and st.button("Show on page", key=f"{key_prefix}-{doc_id}-{chunk_id}-{index}"):
+                _focus_doc(doc_id, chunk_id, pages)
 
 
 if __name__ == "__main__":

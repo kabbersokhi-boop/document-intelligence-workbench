@@ -19,11 +19,13 @@ _CUES: dict[str, tuple[str, ...]] = {
         "effective date",
         "for convenience",
     ),
-    "report": ("executive summary", "findings", "methodology", "appendix", "abstract"),
+    "report": ("executive summary", "findings", "methodology", "appendix", "abstract", "operations report"),
+    "technical": ("specification", "tolerance", "calibrat", "ingress", "part number", "technical report", "table structure"),
+    "procedure": ("runbook", "escalation", "first response", "on-call", "resolution target"),
     "form": ("please complete", "signature", "date of birth", "checkbox"),
     "correspondence": ("dear ", "sincerely", "regards", "to whom it may concern"),
 }
-_ORDER = ("invoice", "contract", "report", "form", "correspondence")
+_ORDER = ("invoice", "contract", "technical", "procedure", "report", "form", "correspondence")
 
 
 def classify_blocks(blocks: list[ParsedBlock]) -> tuple[str, str]:

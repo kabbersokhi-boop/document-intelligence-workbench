@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from diw.generation import GenerationError, limit_text, retryable
+from diw.generation import GenerationError, limit_text, retry_delay, retryable
 from diw.secrets import redact
 from diw.store import Workspace
 from diw.types import DocumentRecord
@@ -27,6 +27,7 @@ def test_rate_limit_is_retryable_and_a_missing_model_is_not_only_via_status():
 
     assert retryable(Rate())
     assert not retryable(RuntimeError("syntax error in the prompt"))
+    assert retry_delay(RuntimeError("Please try again in 3.5s."), 0.4) == 4.0
 
 
 def test_document_ids_cannot_escape_the_index(tmp_path):

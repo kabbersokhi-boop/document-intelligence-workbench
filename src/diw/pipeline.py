@@ -19,9 +19,11 @@ from diw.classify import classify_blocks
 from diw.config import Settings, load_settings
 from diw.generation import GenerationError, GroundedGenerator, build_llm
 from diw.parsing import DoclingParser, DocumentParseError, ParseResult
-from diw.retrieval import CrossEncoderReranker, SentenceTransformerEmbedder
+from diw.retrieval import CrossEncoderReranker, HybridRetriever, SentenceTransformerEmbedder, fuse_keyed
 from diw.store import DocumentIndex, Workspace
+from diw.textutil import tokenize
 from diw.types import Chunk, DocumentRecord, ParsedBlock
+from diw.workflows import instruction_for
 
 
 class Workbench:
@@ -159,6 +161,63 @@ class Workbench:
         reranker = self.reranker if use_rerank else None
         return self.get(doc_id).search(query, self.embedder, reranker)
 
+    def search_library(self, query: str, *, use_rerank: bool = True, k: int = 6):
+        """Search every indexed document, then rank the pool on shared signals.
+
+        Each document is retrieved on its own, because BM25 scores do not compare
+        across indexes. The pooled chunks are then ordered by embedding cosine,
+        which does share a space, and by how many query tokens they contain.
+        """
+
+        wide = HybridRetriever(k=8, candidates=24)
+        query_vec = np.asarray(self.embedder.embed_query(query), dtype=np.float32)
+        query_tokens = tokenize(query)
+        chosen: dict[tuple[str, str], tuple] = {}
+        for index in self.indexes.values():
+            hits = wide.search(
+                query,
+                index.record.chunks,
+                index.embeddings,
+                self.embedder,
+                index.bm25,
+                None,
+            )
+            positions = {id(chunk): offset for offset, chunk in enumerate(index.record.chunks)}
+            for hit in hits:
+                hit.doc_id = index.record.doc_id
+                hit.filename = index.record.filename
+                row = positions.get(id(hit.chunk))
+                dense = 0.0
+                if row is not None and index.embeddings.size:
+                    dense = float(index.embeddings[row] @ query_vec)
+                overlap = 0
+                if query_tokens:
+                    have = set(tokenize(hit.chunk.embed_text))
+                    overlap = sum(1 for token in query_tokens if token in have)
+                key = (hit.doc_id, hit.chunk.chunk_id)
+                previous = chosen.get(key)
+                if previous is None or dense > previous[1]:
+                    chosen[key] = (hit, dense, overlap)
+        dense_order = sorted(chosen, key=lambda key: chosen[key][1], reverse=True)
+        overlap_order = sorted(chosen, key=lambda key: (chosen[key][2], chosen[key][1]), reverse=True)
+        fused_keys = fuse_keyed([dense_order, overlap_order], k=max(k, 24))
+        pool = [chosen[key][0] for key in fused_keys]
+        for hit, key in zip(pool, fused_keys):
+            hit.score = chosen[key][1]
+        reranker = self.reranker if use_rerank else None
+        if reranker is not None and pool:
+            scores = reranker.rerank(query, [hit.chunk for hit in pool])
+            if scores is not None:
+                paired = sorted(zip(pool, scores, strict=True), key=lambda item: item[1], reverse=True)
+                pool = []
+                for hit, score in paired:
+                    hit.rerank_score = float(score)
+                    pool.append(hit)
+        top = pool[:k]
+        for offset, hit in enumerate(top):
+            hit.cite_id = f"s{offset:02d}"
+        return top
+
     def ask(self, doc_id: str, question: str, history: list[dict] | None = None, *, use_rerank: bool = True):
         index = self.get(doc_id)
         hits = self.search(doc_id, question, use_rerank=use_rerank)
@@ -167,6 +226,21 @@ class Workbench:
             hits,
             filename=index.record.filename,
             history=history,
+        )
+        reason = getattr(self.reranker, "disabled_reason", "") if use_rerank else ""
+        if reason:
+            result.warnings.append(f"Reranking was skipped ({reason}). Results are still fused BM25 and dense ranks.")
+        return result
+
+    def ask_library(self, question: str, history: list[dict] | None = None, *, use_rerank: bool = True):
+        hits = self.search_library(question, use_rerank=use_rerank)
+        names = sorted({hit.filename for hit in hits if hit.filename})
+        result = self.generator().answer(
+            question,
+            hits,
+            filename=", ".join(names) or "indexed documents",
+            history=history,
+            library=True,
         )
         reason = getattr(self.reranker, "disabled_reason", "") if use_rerank else ""
         if reason:
@@ -186,6 +260,28 @@ class Workbench:
             filename=index.record.filename,
             hits=hits,
         )
+
+    def run_workflow(self, doc_id: str, *, use_rerank: bool = True) -> dict:
+        """Extract with the instruction for this document's class and save workflow.json."""
+
+        index = self.get(doc_id)
+        record = index.record
+        instruction = instruction_for(record.classification)
+        result = self.extract(doc_id, instruction, use_rerank=use_rerank)
+        payload = {
+            "doc_id": record.doc_id,
+            "filename": record.filename,
+            "classification": record.classification,
+            "instruction": instruction,
+            "summary": result.summary,
+            "fields": result.fields,
+            "tables": result.tables,
+            "warnings": result.warnings,
+            "model": result.model,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        self.workspace.write_payload(record.doc_id, "workflow.json", payload)
+        return payload
 
     def generator(self) -> GroundedGenerator:
         if self._llm is None:

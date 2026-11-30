@@ -17,14 +17,18 @@ PDF
  → citation check against the chunk ids that were actually sent
 ```
 
+A library question searches each document on its own, then re-ranks that pool by embedding cosine and by query-token overlap. Chunk ids restart in every file, so the library prompt uses `s00`, `s01`, … and maps them back to a file and a chunk.
+
 | Stage | Module | What it owns |
 | --- | --- | --- |
 | Parse | `src/diw/parsing.py` | Docling only. Emits `ParsedBlock`. |
 | Chunk | `src/diw/chunking.py` | Heading stack, text windows, row-wise table splits. |
-| Retrieve | `src/diw/retrieval.py` | Dense, BM25, RRF, optional rerank. |
+| Retrieve | `src/diw/retrieval.py` | Dense, BM25, RRF, library fusion, optional rerank. |
 | Generate | `src/diw/generation.py` | Prompts, provider client, citation filter, JSON fields. |
+| Workflow | `src/diw/workflows.py` | Class-specific extract instruction, saved as `workflow.json`. |
+| API | `src/diw/api.py` | Local FastAPI: health, upload, query, workflow. |
 | Index | `src/diw/store.py`, `pipeline.py` | `data/index/<id>/document.json` and `embeddings.npy`. |
-| UI | `app/streamlit_app.py` | Upload, chat, extract, chunk inspector. |
+| UI | `app/streamlit_app.py` | Upload, one-document chat, library chat, extract, chunk inspector. |
 
 The generator talks to a chat-completions client. `GroqChatLLM` is the default. `DIW_LLM_PROVIDER=xai` sends the same prompts to SpaceXAI at `https://api.x.ai/v1` (`XAI_API_KEY`, model `grok-4.7`) without touching retrieval or citations.
 
@@ -38,7 +42,9 @@ The generator talks to a chat-completions client. `GroqChatLLM` is the default. 
 
 **Hard pages do not fail the upload.** The whole PDF is converted first. If that throws, or if it yields almost no text, the parser walks page by page and records which pages failed. Uploads stop at `DIW_MAX_PAGES` (default 30) and 30 MB, with an explicit note. Documents with very little text, or with half their pages failed, surface a reading note instead of a silent empty chat.
 
-**Classification is a cue counter.** Invoice, contract, report, form, correspondence, or other. It does not call the LLM. Two matching cues are required, otherwise the label stays `other`.
+**Classification is a cue counter.** Invoice, contract, technical, procedure, report, form, correspondence, or other. It does not call the LLM. Two matching cues are required, otherwise the label stays `other`. **Run class workflow** uses that label to pick an extraction instruction and writes `workflow.json` next to the index. Ingest itself does not call the model.
+
+**Library citations cannot be bare chunk ids.** `c000` exists in every file. A library answer cites `s00` style aliases, and each citation carries the filename and document id. **Show on page** opens that file.
 
 ## Run
 
@@ -54,7 +60,15 @@ cp .env.example .env
 streamlit run app/streamlit_app.py
 ```
 
-The browser opens a two-column workbench: the PDF page on the left, chat and extraction on the right. **Index the sample agreement** loads the bundled contract. After an answer, **Show on page** highlights the cited region.
+The browser opens a two-column workbench: the PDF page on the left, chat and extraction on the right. **Index the sample agreement** loads the bundled contract. **Index the Helios library** loads the four company documents and the Docling technical report. The sidebar **Ask** switch is **This document** or **Library**. After an answer, **Show on page** highlights the cited region.
+
+The same index is exposed locally, without a public URL:
+
+```bash
+PYTHONPATH=src uvicorn diw.api:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+`GET /health`, `GET /documents`, `POST /documents`, `POST /query` (omit `doc_id` to search the library), and `POST /documents/{id}/workflow`. `Dockerfile` is the container shape for that API. It is not published to a registry, and this repo does not deploy to AWS, Azure, or Google Cloud.
 
 The first PDF download is about 0.5 GB of Docling weights, plus the embedding model (~130 MB) and the reranker (~80 MB). They cache under your Hugging Face directory.
 
@@ -65,14 +79,20 @@ python -m diw.doctor          # key present? sample questions retrieved?
 python scripts/eval_retrieval.py
 pytest                        # chunking, retrieval, citations, store
 pytest -m integration         # Docling on samples/services_agreement.pdf and the scan
+python scripts/eval_corpus.py     # Helios library, real embeddings, Groq
 ```
 
 Sample files:
 
 - `samples/services_agreement.pdf` is a 3-page agreement with a fee table.
 - `samples/scanned_notice.pdf` is image-only. OCR has to read it.
+- `samples/corpus/helios_parts_spec.pdf` is a sensor specification with a five-column parts table.
+- `samples/corpus/helios_invoice_scan.pdf` is an image-only invoice. OCR has to read the total.
+- `samples/corpus/helios_ops_runbook.pdf` is an operations runbook with a queue table.
+- `samples/corpus/helios_q3_report.pdf` is a quarterly site report.
+- `samples/corpus/docling_technical_report.pdf` is the Docling technical report, arXiv:2408.09869, kept as a real multi-page paper rather than another generated fixture.
 
-Regenerate them with `python scripts/make_sample_pdf.py`.
+Regenerate the agreement with `python scripts/make_sample_pdf.py` and the Helios PDFs with `python scripts/make_corpus.py`. The paper is the upstream PDF.
 
 ## Example questions
 
@@ -85,6 +105,17 @@ Ask these of `samples/services_agreement.pdf` after indexing.
 | Who are the parties to the agreement? | Section 1, page 1: **Northwind Analytics Ltd** and **Helios Clinics Group**. |
 
 `scripts/eval_retrieval.py` checks the retrieval half of that table without Groq. It chunks the same strings the PDF was built from and requires each expected phrase, page, and chunk type in the top 6 hits. It does not grade the model's prose. A citation-quality pass is: ask the three questions in the app, confirm each card's page and grid, and confirm a nonsense question returns "The document does not state this."
+
+On the Helios library, ask from **Library** mode:
+
+| Question | Document the citation should name |
+| --- | --- |
+| What is the machining tolerance of the HS-440-A sensor head? | `helios_parts_spec.pdf`, the parts table, **±0.05 mm**. |
+| What is the total due on invoice INV-2026-1844? | `helios_invoice_scan.pdf`, **6391.87**. |
+| What is the resolution target for the priority support queue? | `helios_ops_runbook.pdf`, **4 hours**. |
+| Which clinic site had a no-show rate above 10 percent in Q3 2026? | `helios_q3_report.pdf`, **Denver**, **11.4%**. |
+| Which invoice number bills Helios for the HS-440-A sensor head, and who issued it? | The invoice, **INV-2026-1844**, **Northwind**, not the specification. |
+| What license is Docling released under, and which model does it use for table structure? | The technical report, **MIT**, **TableFormer**. |
 
 For extract mode, use the "Key fields" preset. The fee table under the answer should show three rows, and field quotes should be marked verified.
 
@@ -102,15 +133,19 @@ For extract mode, use the "Key fields" preset. The fee table under the answer sh
 - Set `DIW_APP_PASSWORD` before binding the app to anything other than localhost. The check uses `hmac.compare_digest`.
 - `scripts/eval_live.py` asks the three sample questions on Groq and checks that the cited chunk contains the fact.
 
-Still outside this process, and required before a real multi-user deployment: a worker queue for Docling, object storage, a tenant-scoped vector database, and per-tenant token quotas. The page highlight and the checked questions are already here.
+Still outside this process, and required before a real multi-user deployment: a worker queue for Docling, object storage, a tenant-scoped vector database, and per-tenant token quotas. Nothing here is deployed to a cloud account. The page highlight, the library search, and the checked questions are already here.
 
 ## Layout
 
 ```
 app/streamlit_app.py      UI
-src/diw/                  library
-samples/                  agreement PDF and image-only notice
+src/diw/                  library, including api.py and workflows.py
+samples/                  agreement, scan, and samples/corpus
 scripts/make_sample_pdf.py
+scripts/make_corpus.py
 scripts/eval_retrieval.py
+scripts/eval_live.py
+scripts/eval_corpus.py
+Dockerfile                local API image, not published
 tests/                    unit tests, plus an integration marker for Docling
 ```

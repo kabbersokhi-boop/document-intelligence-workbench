@@ -150,6 +150,40 @@ class HybridRetriever:
         return hits
 
 
+def fuse_keyed(rankings: list[list[tuple]], *, k: int = 6, rrf_k: int = 60) -> list[tuple]:
+    """RRF over ranked keys. Used when scores from separate indexes share no scale."""
+
+    scores: dict[tuple, float] = {}
+    for ranking in rankings:
+        for rank, key in enumerate(ranking):
+            scores[key] = scores.get(key, 0.0) + 1.0 / (rrf_k + rank + 1)
+    ordered = sorted(scores, key=lambda key: scores[key], reverse=True)
+    return ordered[:k]
+
+
+def fuse_library(rankings: list[list[Hit]], *, k: int = 6, rrf_k: int = 60) -> list[Hit]:
+    """Fuse per-document hit lists. BM25 scores are not comparable across indexes.
+
+    Each inner list is already best-first. Fusion uses only those ranks.
+    """
+
+    scores: dict[tuple[str, str], float] = {}
+    chosen: dict[tuple[str, str], Hit] = {}
+    for ranking in rankings:
+        for rank, hit in enumerate(ranking):
+            key = (hit.doc_id, hit.chunk.chunk_id)
+            scores[key] = scores.get(key, 0.0) + 1.0 / (rrf_k + rank + 1)
+            if key not in chosen:
+                chosen[key] = hit
+    ordered = sorted(scores, key=lambda key: scores[key], reverse=True)
+    fused: list[Hit] = []
+    for key in ordered[:k]:
+        hit = chosen[key]
+        hit.score = scores[key]
+        fused.append(hit)
+    return fused
+
+
 def reciprocal_rank_fusion(rankings: list[list[int]], k: int = 60) -> list[int]:
     scores = _rrf_scores(rankings, k)
     return sorted(scores, key=lambda index: scores[index], reverse=True)

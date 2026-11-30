@@ -27,7 +27,7 @@ class DocumentIndex:
         self.retriever = HybridRetriever()
 
     def search(self, query: str, embedder, reranker=None) -> list[Hit]:
-        return self.retriever.search(
+        hits = self.retriever.search(
             query,
             self.record.chunks,
             self.embeddings,
@@ -35,6 +35,10 @@ class DocumentIndex:
             self.bm25,
             reranker,
         )
+        for hit in hits:
+            hit.doc_id = self.record.doc_id
+            hit.filename = self.record.filename
+        return hits
 
 
 class Workspace:
@@ -63,6 +67,17 @@ class Workspace:
         document_tmp = folder / "document.json.tmp"
         document_tmp.write_bytes(payload)
         os.replace(document_tmp, folder / "document.json")
+
+    def write_payload(self, doc_id: str, name: str, payload: dict) -> Path:
+        if name != "workflow.json":
+            raise ValueError("Unsupported payload name.")
+        folder = self.path_for(doc_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        temporary = folder / f"{name}.tmp"
+        temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        target = folder / name
+        os.replace(temporary, target)
+        return target
 
     def load(self, doc_id: str) -> DocumentIndex:
         folder = self.path_for(doc_id)

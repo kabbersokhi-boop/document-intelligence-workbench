@@ -13,6 +13,16 @@ def test_sample_agreement_classifies_as_a_contract():
     assert "agreement" in reason
 
 
+def test_technical_report_cues_are_not_left_as_other():
+    label, _reason = classify_blocks(
+        [
+            ParsedBlock("heading", "Docling Technical Report", page=1, level=1),
+            ParsedBlock("text", "It uses a table structure model called TableFormer.", page=1),
+        ]
+    )
+    assert label == "technical"
+
+
 def test_sparse_text_stays_other():
     label, _reason = classify_blocks([ParsedBlock("text", "Hello there.", page=1)])
     assert label == "other"

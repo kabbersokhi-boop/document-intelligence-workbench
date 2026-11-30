@@ -45,12 +45,14 @@ class Chunk:
     def section_label(self) -> str:
         return " › ".join(self.section_path) if self.section_path else "Document"
 
-    def prompt_block(self) -> str:
+    def prompt_block(self, cite_id: str | None = None, filename: str = "") -> str:
         pages = f"p.{self.page_start}" if self.page_start == self.page_end else f"p.{self.page_start}–{self.page_end}"
         part = ""
         if self.table_part and self.table_parts and self.table_parts > 1:
             part = f" | table part {self.table_part}/{self.table_parts}"
-        header = f"[{self.chunk_id}] {pages} | section: {self.section_label} | type: {self.kind}{part}"
+        label = cite_id or self.chunk_id
+        file_bit = f" | file: {filename}" if filename else ""
+        header = f"[{label}] {pages}{file_bit} | section: {self.section_label} | type: {self.kind}{part}"
         return f"{header}\n{self.text}"
 
     def to_dict(self) -> dict[str, Any]:
@@ -106,6 +108,9 @@ class Hit:
     dense_rank: int | None
     bm25_rank: int | None
     rerank_score: float | None = None
+    doc_id: str = ""
+    filename: str = ""
+    cite_id: str = ""
 
 
 @dataclass
@@ -119,9 +124,19 @@ class Citation:
     table_columns: list[str] | None = None
     table_rows: list[list[str]] | None = None
     boxes: list[dict] | None = None
+    doc_id: str = ""
+    filename: str = ""
+    cite_id: str = ""
 
     @classmethod
-    def from_chunk(cls, chunk: Chunk) -> Citation:
+    def from_chunk(
+        cls,
+        chunk: Chunk,
+        *,
+        doc_id: str = "",
+        filename: str = "",
+        cite_id: str = "",
+    ) -> Citation:
         excerpt = chunk.text.strip()
         if len(excerpt) > 420:
             excerpt = excerpt[:420].rstrip() + "…"
@@ -135,4 +150,7 @@ class Citation:
             table_columns=chunk.table_columns,
             table_rows=chunk.table_rows,
             boxes=list(chunk.boxes) if chunk.boxes else None,
+            doc_id=doc_id,
+            filename=filename,
+            cite_id=cite_id or chunk.chunk_id,
         )
