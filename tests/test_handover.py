@@ -3,9 +3,11 @@
 from pathlib import Path
 
 import httpx
+from PIL import Image
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from diw.config import Settings
@@ -13,6 +15,7 @@ from diw.cursor_composer import CursorComposerLLM
 from diw.followup import expand_followup
 from diw.generation import GenerationError, _clean_fields, build_llm, value_support
 from diw.parsing import (
+    DoclingParser,
     _conversion_notes,
     group_page_runs,
     ocr_required_pages,
@@ -35,6 +38,29 @@ def test_ocr_is_chosen_per_page():
     # A rich text layer does not cancel OCR on a page that also holds a large image.
     assert ocr_required_pages({1: 300}, {1}, enabled=True, page_count=1) == [1]
     assert ocr_required_pages(mixed, {2}, enabled=False, page_count=3) == []
+
+
+def test_letterhead_uses_region_ocr_even_next_to_a_page_covering_scan(tmp_path):
+    bitmap = tmp_path / "bitmap.png"
+    Image.new("RGB", (100, 100), "#dfdfdf").save(bitmap)
+    pdf = tmp_path / "mixed.pdf"
+    canvas = Canvas(str(pdf), pagesize=letter)
+    for image_height in (120, 740, 120):
+        canvas.drawImage(str(bitmap), 0, 792 - image_height, width=612, height=image_height)
+        canvas.drawString(36, 28, "This page contains a reliable native text layer with reference numbers.")
+        canvas.showPage()
+    canvas.save()
+
+    modes = []
+
+    class RecordingParser(DoclingParser):
+        def _parse_span(self, path, start, end, status):
+            modes.append((start, end, self._active_ocr, self._full_page_ocr))
+            blocks = [ParsedBlock("text", "Native text for the parser mode test", n) for n in range(start, end + 1)]
+            return blocks, [], [], 0
+
+    RecordingParser(ocr=True).parse(pdf)
+    assert modes == [(1, 1, True, False), (3, 3, True, False), (2, 2, True, True)]
 
 
 def test_partial_conversion_is_named_without_an_exception():

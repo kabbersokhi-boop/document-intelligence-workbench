@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 
 from diw.preview import normalise_bbox
@@ -26,6 +27,7 @@ _SKIP_LABELS = {"page_header", "page_footer", "furniture", "picture", "chart"}
 _HEADING_LABELS = {"title", "section_header"}
 _TEXT_LAYER_MIN = 40
 _LARGE_IMAGE_RATIO = 0.08
+_PAGE_COVERING_IMAGE_RATIO = 0.5
 _LAYOUT_BATCH = 6
 _OCR_BATCH = 2
 
@@ -94,7 +96,8 @@ class DoclingParser:
         warnings: list[str] = []
         limited = page_count
         counts = page_text_counts(path, limited)
-        image_pages = set(pages_with_large_images(path, limited))
+        image_coverage = page_image_coverage(path, limited)
+        image_pages = {number for number, ratio in image_coverage.items() if ratio >= _LARGE_IMAGE_RATIO}
         ocr_required = ocr_required_pages(counts, image_pages, enabled=self.ocr, page_count=limited)
         if not self.ocr:
             skipped = [
@@ -108,21 +111,19 @@ class DoclingParser:
                     + _format_pages(skipped)
                     + "."
                 )
-        both = [number for number in ocr_required if counts.get(number, 0) >= _TEXT_LAYER_MIN]
-        if both:
+        # Keep native text on pages with embedded images such as letterheads.
+        # A page-covering bitmap can be a scan with only a partial text layer.
+        full_ocr = {number for number in ocr_required if image_coverage.get(number, 0) >= _PAGE_COVERING_IMAGE_RATIO}
+        mixed_full_ocr = sorted(number for number in full_ocr if counts.get(number, 0) >= _TEXT_LAYER_MIN)
+        if mixed_full_ocr:
             warnings.append(
-                "These pages have a text layer and a large image, so full-page OCR still runs on them: "
-                + _format_pages(both)
+                "These pages have a text layer and a page-covering image, so full-page OCR still runs on them: "
+                + _format_pages(mixed_full_ocr)
                 + "."
             )
         status(f"Checking the layout of {limited} pages")
         digital, empty = inspect_pdf_pages(path, limited, fast=limited >= 30)
-        runs = layout_runs(limited, set(ocr_required), digital.keys() | empty)
-        full_ocr = image_pages.intersection(both)
-        # Keep one pipeline in memory. Finish each mode before switching models.
-        def layout_mode(run):
-            use_ocr, start, end = run
-            return use_ocr, use_ocr and any(number in full_ocr for number in range(start, end + 1))
+        runs = layout_runs(limited, set(ocr_required), digital.keys() | empty, full_ocr)
 
         blocks = [block for page_blocks in digital.values() for block in page_blocks]
         methods = {number: "PDF text layer" for number in digital}
@@ -131,12 +132,12 @@ class DoclingParser:
         failed: list[int] = []
         figures = 0
         completed = len(digital) + len(empty)
-        for use_ocr, start, end in sorted(runs, key=layout_mode):
+        # Keep one pipeline in memory. Finish each mode before switching models.
+        for use_ocr, full_page, start, end in sorted(runs):
             span_label = str(start) if start == end else f"{start}–{end}"
             status(f"Reading layout · pages {span_label} · {completed} of {limited} pages checked")
             for number in range(start, end + 1):
                 methods[number] = "Docling layout + OCR" if use_ocr else "Docling layout"
-            _, full_page = layout_mode((use_ocr, start, end))
             self._set_ocr(use_ocr, full_page=full_page)
             span = end - start + 1
             batch = _OCR_BATCH if use_ocr else _LAYOUT_BATCH
@@ -576,15 +577,19 @@ def group_page_runs(page_count: int, ocr_pages: set[int]) -> list[tuple[bool, in
     return runs
 
 
-def layout_runs(page_count: int, ocr_pages: set[int], bypassed: set[int]) -> list[tuple[bool, int, int]]:
+def layout_runs(
+    page_count: int, ocr_pages: set[int], bypassed: set[int], full_ocr: set[int]
+) -> list[tuple[bool, bool, int, int]]:
+    def mode(number):
+        if number in bypassed:
+            return None
+        return number in ocr_pages, number in full_ocr
+
     runs = []
-    for use_ocr, start, end in group_page_runs(page_count, ocr_pages):
-        first = start
-        for number in range(start, end + 2):
-            if number in bypassed or number == end + 1:
-                if first < number:
-                    runs.append((use_ocr, first, number - 1))
-                first = number + 1
+    for flags, pages in groupby(range(1, page_count + 1), key=mode):
+        if flags is not None:
+            span = list(pages)
+            runs.append((*flags, span[0], span[-1]))
     return runs
 
 
@@ -665,13 +670,13 @@ def page_text_counts(path: Path, page_count: int) -> dict[int, int]:
     return counts
 
 
-def pages_with_large_images(path: Path, page_count: int, *, min_ratio: float = _LARGE_IMAGE_RATIO) -> list[int]:
-    """Pages whose largest image covers a real region, not a small logo."""
+def page_image_coverage(path: Path, page_count: int) -> dict[int, float]:
+    """Return the page area fraction of the largest bitmap on each page."""
 
     import pypdfium2 as pdfium
 
     pdf = pdfium.PdfDocument(str(path))
-    found: list[int] = []
+    coverage: dict[int, float] = {}
     try:
         for number in range(1, page_count + 1):
             page = pdf[number - 1]
@@ -684,14 +689,12 @@ def pages_with_large_images(path: Path, page_count: int, *, min_ratio: float = _
                         continue
                     left, bottom, right, top = obj.get_bounds()
                     ratio = abs(right - left) * abs(top - bottom) / area
-                    if ratio >= min_ratio:
-                        found.append(number)
-                        break
+                    coverage[number] = max(coverage.get(number, 0), ratio)
             finally:
                 page.close()
     finally:
         pdf.close()
-    return found
+    return coverage
 
 
 def blank_pages(blocks: list[ParsedBlock], processed: int, failed: list[int]) -> list[int]:
