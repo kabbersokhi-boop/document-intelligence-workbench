@@ -1,0 +1,118 @@
+from dataclasses import replace
+from io import BytesIO
+import json
+import re
+from threading import Event
+import time
+
+from fastapi.testclient import TestClient
+from PIL import Image, ImageChops
+from reportlab.pdfgen.canvas import Canvas
+
+from diw.api import create_app
+from diw.parsing import ParseResult
+from diw.pipeline import Workbench
+from diw.retrieval import HashEmbedder
+from diw.types import ParsedBlock
+
+from test_library import _settings
+
+
+def _pdf(tmp_path, filename):
+    path = tmp_path / filename
+    canvas = Canvas(str(path), invariant=1)
+    canvas.drawString(80, 620, filename)
+    canvas.showPage()
+    canvas.save()
+    return path
+
+
+class FixtureParser:
+    def parse(self, path, on_status=None):
+        return ParseResult([ParsedBlock("text", "Valve RX-435 was recorded at 26 bar.", 1,
+                                       boxes=[dict(page=1, x0=.13, y0=.2, x1=.8, y1=.27)])], 1)
+
+
+class FixtureComposer:
+    single_call = True
+
+    def complete(self, messages, **_):
+        self.prompt = messages[-1]["content"]
+        citation = re.search(r"\[((?:c|s)\d+)\]", self.prompt)[1]
+        return f"The reported pressure is 26 bar [{citation}]."
+
+    def record_sources(self, citations, **_):
+        self.citations = citations
+        return {"run_id": "deterministic-fixture", "reported_model": "local fixture", "request_id": "internal"}
+
+
+def test_saved_mapping_preview_and_signed_followup(tmp_path):
+    settings = replace(_settings(tmp_path), llm_provider="cursor_composer")
+    llm = FixtureComposer()
+    bench = Workbench(settings, parser=FixtureParser(), embedder=HashEmbedder(), llm=llm)
+    pdf = _pdf(tmp_path, "fixture-pressure.pdf")
+    record = bench.ingest(pdf, pdf.name)
+    doc = record.doc_id
+    client = TestClient(create_app(bench))
+    assert client.get("/documents").json()[0]["ai_analysis_enabled"] is False
+    blocked = client.post("/query", json={"document_id": doc, "doc_ids": [doc], "question": "What pressure?"})
+    assert blocked.status_code == 403
+    approved = client.put(f"/documents/{doc}/cloud-approval", json={
+        "sha256": record.sha256, "approved": True, "authorized_to_share": True,
+    })
+    assert approved.status_code == 200
+
+    original = {"doc_ids": [doc], "question": "What pressure was recorded for RX-435?"}
+    answer = client.post("/query", json=original).json()
+    assert answer["receipt"] == {"run_id": "deterministic-fixture", "reported_model": "local fixture"}
+    citation = answer["citations"][0]
+    assert citation["doc_id"] == doc and citation["page_start"] == 1 and citation["boxes"][0]["x0"] == .13
+    followup = dict(original, question="What was its unit?", history=[{"role": "user", "content": original["question"]}])
+    assert client.post("/query", json=followup).status_code == 403
+    followup["history_token"] = answer["history_token"]
+    assert client.post("/query", json=followup).status_code == 200
+    assert "User: What pressure was recorded for RX-435?" in llm.prompt
+
+    ledger = settings.data_dir / "cursor_composer_ledger.json"
+    saved = {"run_id": "deterministic-fixture", "status": "finished", "question": original["question"],
+             "display_answer": answer["text"], "citations": [citation], "fields": []}
+    ledger.write_text(json.dumps([saved]))
+    assert client.get("/workspace/saved").json()[0]["citations"] == [citation]
+    assert client.get(f"/documents/{doc}/pdf").content == pdf.read_bytes()
+
+    page = f"/documents/{doc}/pages/1"
+    plain = client.post(page, json={"boxes": []})
+    highlighted = client.post(page, json={"boxes": citation["boxes"]})
+    assert plain.headers["content-type"] == "image/png"
+    difference = ImageChops.difference(Image.open(BytesIO(plain.content)), Image.open(BytesIO(highlighted.content))).getbbox()
+    assert difference and difference[0] > 0 and difference[1] > 0
+
+
+def test_upload_job_reports_progress_and_cancels_before_publication(tmp_path):
+    entered = Event()
+    release = Event()
+
+    class Pausable:
+        def parse(self, path, on_status):
+            on_status("Reading layout · page 1")
+            entered.set()
+            assert release.wait(10)
+            on_status("Saving the index")
+            return ParseResult([ParsedBlock("text", "Fixture page", 1)], 1)
+
+    bench = Workbench(_settings(tmp_path), parser=Pausable(), embedder=HashEmbedder())
+    client = TestClient(create_app(bench))
+    try:
+        submitted = client.post("/workspace/uploads", files={"file": ("new.pdf", b"%PDF deterministic fixture")})
+        assert submitted.status_code == 202 and entered.wait(5)
+        path = "/workspace/uploads/" + submitted.json()["id"]
+        assert client.get(path).json()["message"] == "Reading layout · page 1"
+        assert client.delete(path).json()["message"] == "Stopping after the current batch"
+    finally:
+        release.set()
+    end = time.monotonic() + 5
+    while (state := client.get(path).json()["state"]) == "processing" and time.monotonic() < end:
+        time.sleep(.01)
+    assert state == "cancelled"
+    assert client.get("/documents").json() == []
+    assert list(bench.settings.upload_dir.iterdir()) == []

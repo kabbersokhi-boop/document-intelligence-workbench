@@ -1,5 +1,7 @@
 # Document Intelligence Workbench
 
+The [Papertrail walkthrough](NEXTJS_WALKTHROUGH.md) covers the Next.js workspace, its local setup, and the three-document invoice reconciliation demo.
+
 Upload a PDF, including a scan or a page with a real table. Then either ask questions that come back with page and section citations, or extract a summary and structured fields. Tables in the JSON result are the parser grid, not a paragraph the model retyped.
 
 The pipeline is local until you ask for an answer. Parsing, embeddings, and the index never leave the machine. Generation calls [Groq](https://console.groq.com/docs/quickstart) with `GROQ_API_KEY`.
