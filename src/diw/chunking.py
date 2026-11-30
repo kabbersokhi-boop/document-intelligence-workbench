@@ -25,6 +25,7 @@ def chunk_blocks(
     section: list[tuple[int, str]] = []
     buffer: list[ParsedBlock] = []
     pending_caption = ""
+    pending_caption_boxes: list[dict] = []
 
     def path() -> list[str]:
         return [title for _, title in section]
@@ -49,12 +50,25 @@ def chunk_blocks(
             continue
         if block.kind == "caption":
             pending_caption = block.text.strip()
+            pending_caption_boxes = list(block.boxes or [])
             continue
         if block.kind == "table":
             flush()
             caption = pending_caption or block.text.strip()
+            boxes = list(block.boxes or []) + pending_caption_boxes
             pending_caption = ""
-            chunks.extend(_table_chunks(block, path(), caption, table_chars))
+            pending_caption_boxes = []
+            table_block = block if not boxes else ParsedBlock(
+                block.kind,
+                block.text,
+                page=block.page,
+                level=block.level,
+                table_columns=block.table_columns,
+                table_rows=block.table_rows,
+                table_markdown=block.table_markdown,
+                boxes=boxes,
+            )
+            chunks.extend(_table_chunks(table_block, path(), caption, table_chars))
             continue
         if pending_caption and block.kind in {"text", "list"}:
             block = ParsedBlock(
@@ -82,11 +96,18 @@ def chunk_blocks(
 
 
 def _pack_text(blocks: list[ParsedBlock], section_path: list[str], limit: int) -> list[Chunk]:
-    paragraphs = [_render_block(block) for block in blocks]
-    pages = [block.page for block in blocks]
-    pieces = _window(paragraphs, pages, limit)
+    units: list[tuple[str, int, list[dict]]] = []
+    for block in blocks:
+        text = _render_block(block)
+        boxes = list(block.boxes or [])
+        page = block.page
+        if len(text) <= limit:
+            units.append((text, page, boxes))
+            continue
+        for piece in _split_long(text, limit):
+            units.append((piece, page, boxes))
     built: list[Chunk] = []
-    for text, page_start, page_end in pieces:
+    for text, page_start, page_end, boxes in _window(units, limit):
         body = text.strip()
         if not body:
             continue
@@ -101,6 +122,7 @@ def _pack_text(blocks: list[ParsedBlock], section_path: list[str], limit: int) -
                 page_end=page_end,
                 section_path=list(section_path),
                 embed_text=embed,
+                boxes=boxes or None,
             )
         )
     return built
@@ -114,40 +136,44 @@ def _render_block(block: ParsedBlock) -> str:
     return text
 
 
-def _window(paragraphs: list[str], pages: list[int], limit: int) -> list[tuple[str, int, int]]:
-    """Pack paragraphs. A paragraph longer than `limit` is split on sentences."""
+def _window(units: list[tuple[str, int, list[dict]]], limit: int) -> list[tuple[str, int, int, list[dict]]]:
+    """Pack paragraphs. Each unit is text, page, and the boxes that produced it."""
 
-    units: list[tuple[str, int]] = []
-    for paragraph, page in zip(paragraphs, pages, strict=True):
-        if len(paragraph) <= limit:
-            units.append((paragraph, page))
-            continue
-        for piece in _split_long(paragraph, limit):
-            units.append((piece, page))
-
-    packed: list[tuple[str, int, int]] = []
-    buf: list[tuple[str, int]] = []
+    packed: list[tuple[str, int, int, list[dict]]] = []
+    buf: list[tuple[str, int, list[dict]]] = []
 
     def emit() -> None:
         if not buf:
             return
-        text = "\n\n".join(part for part, _ in buf).strip()
-        packed.append((text, buf[0][1], buf[-1][1]))
+        text = "\n\n".join(part for part, _, _ in buf).strip()
+        boxes = _merge_boxes(box for _, _, group in buf for box in group)
+        packed.append((text, buf[0][1], buf[-1][1], boxes))
 
     for unit in units:
         candidate = buf + [unit]
-        size = sum(len(part) for part, _ in candidate) + 2 * (len(candidate) - 1)
+        size = sum(len(part) for part, _, _ in candidate) + 2 * (len(candidate) - 1)
         if buf and size > limit:
             emit()
             overlap = buf[-1] if len(buf[-1][0]) <= TEXT_OVERLAP else None
             buf = [overlap] if overlap else []
-            # Avoid duplicating when the overlap alone already contains the new unit.
             if not buf or buf[0][0] != unit[0]:
                 buf.append(unit)
         else:
             buf = candidate
     emit()
     return packed
+
+
+def _merge_boxes(boxes) -> list[dict]:
+    seen: set[tuple] = set()
+    merged = []
+    for box in boxes:
+        key = (box.get("page"), round(float(box["x0"]), 4), round(float(box["y0"]), 4), round(float(box["x1"]), 4), round(float(box["y1"]), 4))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(dict(box))
+    return merged
 
 
 def _split_long(paragraph: str, limit: int) -> list[str]:
@@ -183,10 +209,10 @@ def _table_chunks(block: ParsedBlock, section_path: list[str], caption: str, lim
     columns = list(block.table_columns or [])
     rows = [list(row) for row in (block.table_rows or [])]
     if not columns and block.table_markdown:
-        return [_table_chunk(block.table_markdown, section_path, block.page, None, None, None, None)]
+        return [_table_chunk(block.table_markdown, section_path, block.page, None, None, None, None, block.boxes)]
     if not columns and not rows:
         text = (caption or block.text or "Empty table").strip()
-        return [_table_chunk(text, section_path, block.page, columns, rows, None, None)]
+        return [_table_chunk(text, section_path, block.page, columns, rows, None, None, block.boxes)]
 
     groups = _split_rows(columns, rows, limit)
     total = len(groups)
@@ -207,6 +233,7 @@ def _table_chunks(block: ParsedBlock, section_path: list[str], caption: str, lim
                 group,
                 part_index if total > 1 else None,
                 total if total > 1 else None,
+                block.boxes,
             )
         )
     return chunks
@@ -220,6 +247,7 @@ def _table_chunk(
     rows: list[list[str]] | None,
     part: int | None,
     parts: int | None,
+    boxes: list[dict] | None,
 ) -> Chunk:
     section_line = " › ".join(section_path) if section_path else "Document"
     embed = f"section: {section_line}\ntype: table\n{text}"
@@ -235,6 +263,7 @@ def _table_chunk(
         table_rows=rows,
         table_part=part,
         table_parts=parts,
+        boxes=list(boxes) if boxes else None,
     )
 
 

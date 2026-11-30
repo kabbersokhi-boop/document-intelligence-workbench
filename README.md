@@ -54,6 +54,8 @@ cp .env.example .env
 streamlit run app/streamlit_app.py
 ```
 
+The browser opens a two-column workbench: the PDF page on the left, chat and extraction on the right. **Index the sample agreement** loads the bundled contract. After an answer, **Show on page** highlights the cited region.
+
 The first PDF download is about 0.5 GB of Docling weights, plus the embedding model (~130 MB) and the reranker (~80 MB). They cache under your Hugging Face directory.
 
 Indexing works with no API key. Chat and extract need one.

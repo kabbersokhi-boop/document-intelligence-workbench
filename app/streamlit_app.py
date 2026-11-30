@@ -20,8 +20,19 @@ import streamlit as st
 from diw.generation import GenerationError
 from diw.parsing import DocumentParseError
 from diw.pipeline import Workbench, section_outline
+from diw.preview import render_page
 
 st.set_page_config(page_title="Document Intelligence Workbench", page_icon="▣", layout="wide")
+st.markdown(
+    """
+    <style>
+      .block-container {padding-top: 1.1rem; max-width: 1280px;}
+      h1 {letter-spacing: -0.04em; font-weight: 650;}
+      div[data-testid="stCaptionContainer"] {color: #3d4a43;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 PRESETS = {
     "Commercial summary": "Summarise the parties, term, fees, payment terms, and termination rights.",
@@ -70,29 +81,81 @@ def main() -> None:
                 st.session_state.pop("doc_id", None)
                 st.rerun()
 
+    page_col, work_col = st.columns([1.05, 1], gap="large")
     if selected is None:
-        st.markdown(
-            "Upload a born-digital or scanned PDF. Indexing stays on this machine. "
-            "Chat and extraction call Groq only when you ask a question."
-        )
+        with page_col:
+            st.subheader("Document")
+            sample = ROOT / "samples" / "services_agreement.pdf"
+            _show_page(sample, 1, [], caption="Sample agreement, not indexed yet")
+        with work_col:
+            st.subheader("Ask or extract")
+            st.markdown(
+                "This is the workbench. The page on the left is the document. "
+                "Answers on the right cite a chunk, and **Show on page** paints that region."
+            )
+            st.markdown(
+                "1. **Chat** for a grounded answer with page and section citations.\n"
+                "2. **Extract / Summarise** for a summary or JSON fields. Tables stay the parser grid.\n"
+                "3. **Chunks** to inspect exactly what retrieval can see."
+            )
+            if st.button("Index the sample agreement", type="primary"):
+                _index_path(workbench, sample, sample.name, ocr=False)
+                st.rerun()
+            st.caption("Or upload any PDF from the sidebar. Indexing stays on this machine.")
         return
 
     record = workbench.get(selected).record
-    if record.warnings:
-        with st.expander("Reading notes", expanded=True):
-            for warning in record.warnings:
-                st.warning(warning)
-    outline = section_outline(record.chunks)
-    if outline:
-        st.caption("Sections  ·  " + "   ·   ".join(outline[:12]))
+    focus_id = st.session_state.get(f"focus:{record.doc_id}")
+    focus = next((chunk for chunk in record.chunks if chunk.chunk_id == focus_id), None)
+    page_key = f"page:{record.doc_id}"
+    if page_key not in st.session_state:
+        st.session_state[page_key] = focus.page_start if focus else 1
+    with page_col:
+        st.subheader(record.filename)
+        st.caption(f"{record.classification} · {record.classification_reason}")
+        pages = list(range(1, max(record.page_count, 1) + 1))
+        current = int(st.session_state.get(page_key) or 1)
+        if current not in pages:
+            current = pages[0]
+        chosen = st.selectbox("Page", pages, index=pages.index(current))
+        st.session_state[page_key] = chosen
+        boxes = list(focus.boxes or []) if focus and focus.page_start == chosen else []
+        note = f"Highlighting {focus.chunk_id} · {focus.section_label}" if boxes else "Select Show on page under a citation"
+        _show_page(workbench.source_pdf(record.doc_id), chosen, boxes, caption=note)
+        if record.warnings:
+            with st.expander("Reading notes"):
+                for warning in record.warnings:
+                    st.warning(warning)
+    with work_col:
+        outline = section_outline(record.chunks)
+        if outline:
+            st.caption(" · ".join(outline[:8]))
+        chat_tab, extract_tab, chunks_tab = st.tabs(["Chat", "Extract / Summarise", "Chunks"])
+        with chat_tab:
+            _chat(workbench, record, use_rerank)
+        with extract_tab:
+            _extract(workbench, record, use_rerank)
+        with chunks_tab:
+            _chunks(record)
 
-    chat_tab, extract_tab, chunks_tab = st.tabs(["Chat", "Extract / Summarise", "Chunks"])
-    with chat_tab:
-        _chat(workbench, record.doc_id, use_rerank)
-    with extract_tab:
-        _extract(workbench, record.doc_id, use_rerank)
-    with chunks_tab:
-        _chunks(record)
+
+def _show_page(pdf_path: Path, page_number: int, boxes: list[dict], *, caption: str) -> None:
+    if not pdf_path.is_file():
+        st.info("The PDF file is not on disk yet.")
+        return
+    try:
+        image = render_page(pdf_path, page_number, boxes)
+    except Exception as exc:
+        st.error(f"Could not render page {page_number} ({type(exc).__name__}).")
+        return
+    st.image(image, caption=caption, width="stretch")
+
+
+def _index_path(workbench: Workbench, path: Path, filename: str, *, ocr: bool) -> None:
+    with st.status(f"Indexing {filename}", expanded=True) as status:
+        record = workbench.ingest(path, filename, on_status=status.write, ocr=ocr)
+        status.update(label=f"Indexed {record.filename}", state="complete")
+    st.session_state["doc_id"] = record.doc_id
 
 
 def _index_upload(workbench: Workbench, upload, ocr: bool) -> None:
@@ -101,27 +164,22 @@ def _index_upload(workbench: Workbench, upload, ocr: bool) -> None:
         handle.write(upload.getvalue())
         temporary = Path(handle.name)
     try:
-        with st.status("Indexing document", expanded=True) as status:
-            def on_status(message: str) -> None:
-                status.write(message)
-
-            record = workbench.ingest(temporary, upload.name, on_status=on_status, ocr=ocr)
-            status.update(label=f"Indexed {record.filename}", state="complete")
-        st.session_state["doc_id"] = record.doc_id
+        _index_path(workbench, temporary, upload.name, ocr=ocr)
     except (DocumentParseError, GenerationError, OSError) as exc:
         st.error(str(exc))
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def _chat(workbench: Workbench, doc_id: str, use_rerank: bool) -> None:
+def _chat(workbench: Workbench, record, use_rerank: bool) -> None:
+    doc_id = record.doc_id
     store = st.session_state.setdefault("chats", {})
     history = store.setdefault(doc_id, [])
-    for message in history:
+    for index, message in enumerate(history):
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
             if message["role"] == "assistant":
-                _render_answer_meta(message)
+                _render_answer_meta(message, record, f"hist-{index}")
 
     question = st.chat_input("Ask a question that the document can answer")
     if not question:
@@ -139,11 +197,12 @@ def _chat(workbench: Workbench, doc_id: str, use_rerank: bool) -> None:
             return
         st.markdown(result.text)
         payload = _result_payload(result)
-        _render_answer_meta(payload)
+        _render_answer_meta(payload, record, "live")
         history.append({"role": "assistant", "content": result.text, **payload})
 
 
-def _extract(workbench: Workbench, doc_id: str, use_rerank: bool) -> None:
+def _extract(workbench: Workbench, record, use_rerank: bool) -> None:
+    doc_id = record.doc_id
     mode = st.radio("Mode", ["Summarise", "Structured fields"], horizontal=True)
     preset = st.selectbox("Preset", ["Custom"] + list(PRESETS))
     default = "" if preset == "Custom" else PRESETS[preset]
@@ -183,7 +242,7 @@ def _extract(workbench: Workbench, doc_id: str, use_rerank: bool) -> None:
             st.dataframe(frame, hide_index=True)
     if result.citations:
         st.subheader("Citations")
-        _citation_cards(result.citations)
+        _citation_cards(result.citations, record, "extract")
 
 
 def _chunks(record) -> None:
@@ -247,7 +306,13 @@ def _citation_dict(citation) -> dict:
     }
 
 
-def _render_answer_meta(message: dict) -> None:
+def _focus(record, chunk_id: str, page: int) -> None:
+    st.session_state[f"focus:{record.doc_id}"] = chunk_id
+    st.session_state[f"page:{record.doc_id}"] = int(page)
+    st.rerun()
+
+
+def _render_answer_meta(message: dict, record, key_prefix: str) -> None:
     if message.get("model"):
         st.caption(f"Model {message['model']}")
     for warning in message.get("warnings") or []:
@@ -259,7 +324,7 @@ def _render_answer_meta(message: dict) -> None:
     citations = message.get("citations") or []
     if citations:
         st.markdown("**Cited**")
-        _citation_cards(citations)
+        _citation_cards(citations, record, key_prefix)
     hits = message.get("hits") or []
     if hits:
         with st.expander("Retrieved sources"):
@@ -277,8 +342,8 @@ def _render_answer_meta(message: dict) -> None:
                 st.write(hit["excerpt"])
 
 
-def _citation_cards(citations) -> None:
-    for citation in citations:
+def _citation_cards(citations, record, key_prefix: str) -> None:
+    for index, citation in enumerate(citations):
         pages = citation["page_start"] if isinstance(citation, dict) else citation.page_start
         page_end = citation["page_end"] if isinstance(citation, dict) else citation.page_end
         page_label = f"p.{pages}" if pages == page_end else f"p.{pages}–{page_end}"
@@ -294,6 +359,8 @@ def _citation_cards(citations) -> None:
                 st.dataframe(pd.DataFrame(rows, columns=columns), hide_index=True)
             else:
                 st.write(excerpt)
+            if st.button("Show on page", key=f"{key_prefix}-{chunk_id}-{index}"):
+                _focus(record, chunk_id, pages)
 
 
 if __name__ == "__main__":

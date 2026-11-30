@@ -14,6 +14,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from diw.preview import normalise_bbox
 from diw.textutil import cell_str, markdown_table
 from diw.types import ParsedBlock
 
@@ -196,7 +197,7 @@ def blocks_from_document(document, warnings: list[str]) -> tuple[list[ParsedBloc
     items = list(document.iterate_items())
     for item, level in items:
         label = _label(item)
-        page, _box = _provenance(item)
+        page, boxes = _provenance(item, document)
         if page:
             last_page = page
         else:
@@ -209,7 +210,7 @@ def blocks_from_document(document, warnings: list[str]) -> tuple[list[ParsedBloc
         if _is_table(item, label):
             key = _item_key(item)
             seen_tables.add(key)
-            blocks.append(_table_block(item, document, page, warnings))
+            blocks.append(_table_block(item, document, page, warnings, boxes))
             continue
         text = (getattr(item, "text", None) or "").strip()
         if not text:
@@ -218,27 +219,27 @@ def blocks_from_document(document, warnings: list[str]) -> tuple[list[ParsedBloc
             heading_level = int(level) if isinstance(level, int) and level > 0 else 1
             if label == "title":
                 heading_level = 1
-            blocks.append(ParsedBlock("heading", text, page=page, level=heading_level))
+            blocks.append(ParsedBlock("heading", text, page=page, level=heading_level, boxes=boxes))
             continue
         if label == "caption":
-            blocks.append(ParsedBlock("caption", text, page=page))
+            blocks.append(ParsedBlock("caption", text, page=page, boxes=boxes))
             continue
         kind = "list" if label == "list_item" else "text"
-        blocks.append(ParsedBlock(kind, text, page=page))
+        blocks.append(ParsedBlock(kind, text, page=page, boxes=boxes))
 
     for table in getattr(document, "tables", []) or []:
         key = _item_key(table)
         if key in seen_tables:
             continue
-        page, _box = _provenance(table)
+        page, boxes = _provenance(table, document)
         warnings.append("A table was found outside reading order and appended at the end.")
-        blocks.append(_table_block(table, document, page or last_page, warnings))
+        blocks.append(_table_block(table, document, page or last_page, warnings, boxes))
     if figures:
         warnings.append(f"Skipped {figures} figure(s) that had no extracted text.")
     return blocks, figures
 
 
-def _table_block(table, document, page: int, warnings: list[str]) -> ParsedBlock:
+def _table_block(table, document, page: int, warnings: list[str], boxes: list[dict] | None = None) -> ParsedBlock:
     caption = _caption(table)
     columns: list[str] = []
     rows: list[list[str]] = []
@@ -266,6 +267,7 @@ def _table_block(table, document, page: int, warnings: list[str]) -> ParsedBlock
         table_columns=columns or None,
         table_rows=rows or None,
         table_markdown=markdown or None,
+        boxes=boxes or None,
     )
 
 
@@ -297,14 +299,41 @@ def _item_key(item) -> str:
     return str(ref) if ref else f"id:{id(item)}"
 
 
-def _provenance(item) -> tuple[int | None, dict | None]:
+def _provenance(item, document) -> tuple[int | None, list[dict] | None]:
     prov = getattr(item, "prov", None) or []
     if not prov:
         return None, None
     first = prov[0]
     page = getattr(first, "page_no", None)
     page_no = int(page) if page else None
-    return page_no, None
+    boxes: list[dict] = []
+    for entry in prov:
+        entry_page = getattr(entry, "page_no", None) or page_no
+        bbox = getattr(entry, "bbox", None)
+        if bbox is None or not entry_page:
+            continue
+        size = _page_size(document, int(entry_page))
+        if size is None:
+            continue
+        box = normalise_bbox(bbox, int(entry_page), size[0], size[1])
+        if box is not None:
+            boxes.append(box)
+    return page_no, boxes or None
+
+
+def _page_size(document, page_no: int) -> tuple[float, float] | None:
+    pages = getattr(document, "pages", None) or {}
+    page = pages.get(page_no) if hasattr(pages, "get") else None
+    if page is None and hasattr(pages, "get"):
+        page = pages.get(str(page_no))
+    size = getattr(page, "size", None)
+    if size is None:
+        return None
+    width = float(getattr(size, "width", 0) or 0)
+    height = float(getattr(size, "height", 0) or 0)
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
 
 
 def _force_page(blocks: list[ParsedBlock], number: int) -> None:

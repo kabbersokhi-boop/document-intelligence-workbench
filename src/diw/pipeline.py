@@ -145,6 +145,9 @@ class Workbench:
             raise KeyError(doc_id)
         return self.indexes[doc_id]
 
+    def source_pdf(self, doc_id: str) -> Path:
+        return self.settings.upload_dir / f"{doc_id}.pdf"
+
     def delete(self, doc_id: str) -> None:
         self.workspace.delete(doc_id)
         self.indexes.pop(doc_id, None)

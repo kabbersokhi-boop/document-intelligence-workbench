@@ -21,6 +21,7 @@ class ParsedBlock:
     table_columns: list[str] | None = None
     table_rows: list[list[str]] | None = None
     table_markdown: str | None = None
+    boxes: list[dict] | None = None
 
 
 @dataclass
@@ -38,6 +39,7 @@ class Chunk:
     table_rows: list[list[str]] | None = None
     table_part: int | None = None
     table_parts: int | None = None
+    boxes: list[dict] | None = None
 
     @property
     def section_label(self) -> str:
@@ -116,6 +118,7 @@ class Citation:
     excerpt: str
     table_columns: list[str] | None = None
     table_rows: list[list[str]] | None = None
+    boxes: list[dict] | None = None
 
     @classmethod
     def from_chunk(cls, chunk: Chunk) -> Citation:
@@ -131,4 +134,5 @@ class Citation:
             excerpt=excerpt,
             table_columns=chunk.table_columns,
             table_rows=chunk.table_rows,
+            boxes=list(chunk.boxes) if chunk.boxes else None,
         )
