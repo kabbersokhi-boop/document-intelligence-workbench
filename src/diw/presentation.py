@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, field
 from io import BytesIO
 from pathlib import Path
 from threading import Event, Lock
+from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
@@ -22,6 +23,7 @@ from diw.parsing import DocumentParseError, IngestionCancelled
 from diw.pipeline import CloudAccessError, Workbench
 from diw.preview import PDFIUM_LOCK, render_page
 from diw.reconciliation import reconcile
+from diw.rfq import analyse_rfq, save_report
 from diw.secrets import redact
 from diw.types import Citation
 from diw.workflows import instruction_for
@@ -45,6 +47,17 @@ class ReconcileIn(BaseModel):
     invoice: str = Field(pattern=r"^[a-f0-9]{8,32}$")
     purchase_order: str = Field(pattern=r"^[a-f0-9]{8,32}$")
     contract: str = Field(pattern=r"^[a-f0-9]{8,32}$")
+
+
+RFQDocumentId = Annotated[str, Field(pattern=r"^[a-f0-9]{8,32}$")]
+
+
+class RFQIn(BaseModel):
+    enquiry_text: str = Field(default="", max_length=8000)
+    enquiry_id: RFQDocumentId | None = None
+    catalogue_ids: list[RFQDocumentId] = Field(min_length=1, max_length=4)
+    approved_documents: dict[RFQDocumentId, Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] = Field(max_length=5)
+    authorized_to_share: bool = False
 
 
 class Box(BaseModel):
@@ -127,6 +140,40 @@ def presentation_router(bench: Workbench) -> APIRouter:
         if len(set(roles.values())) != len(roles):
             raise HTTPException(400, "Select a different PDF for each document role.")
         return reconcile({role: record_for(doc_id) for role, doc_id in roles.items()})
+
+    rfq_reports = bench.settings.data_dir / "rfq-reports"
+
+    @router.get("/workspace/rfq")
+    def list_rfq():
+        reports = [json.loads(path.read_text(encoding="utf-8")) for path in rfq_reports.glob("*.json")]
+        reports.sort(key=lambda report: report["created_at"], reverse=True)
+        return [{key: report[key] for key in ("id", "created_at", "catalogues", "overall")} for report in reports]
+
+    @router.get("/workspace/rfq/{report_id}")
+    def get_rfq(report_id: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]):
+        path = rfq_reports / f"{report_id}.json"
+        if not path.is_file():
+            raise HTTPException(404, "Unknown RFQ report.")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    @router.post("/workspace/rfq")
+    def run_rfq(body: RFQIn):
+        enquiry = body.enquiry_text.strip()
+        ids = body.catalogue_ids
+        if bool(enquiry) == bool(body.enquiry_id) or len(set(ids)) != len(ids) or body.enquiry_id in ids:
+            raise HTTPException(400, "Select one enquiry and distinct catalogue PDFs.")
+        if not body.authorized_to_share:
+            raise HTTPException(403, "Confirm permission to share the enquiry and selected catalogue excerpts.")
+        for doc_id in [*ids, *([body.enquiry_id] if body.enquiry_id else [])]:
+            record_for(doc_id)
+        try:
+            report = analyse_rfq(bench, enquiry, body.enquiry_id, ids, body.approved_documents)
+        except KeyError as exc:
+            raise HTTPException(404, "A selected document is unavailable.") from exc
+        except GenerationError as exc:
+            fail(exc)
+        report["receipt"] = public_receipt(report["receipt"])
+        return save_report(rfq_reports, report)
 
     @router.get("/workspace/saved")
     def saved():

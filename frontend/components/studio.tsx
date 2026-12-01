@@ -77,9 +77,9 @@ export function RunDetails({ result }: { result: Pick<Answer, 'receipt' | 'warni
   return <details className="diagnostic-inline"><summary>Verification details</summary>{result.receipt?.run_id && <p>Composer run <code>{result.receipt.run_id}</code></p>}{result.warnings?.map(warning => <p key={warning}>{warning}</p>)}</details>;
 }
 
-export function Workflows({ documents, selected, details, onSelect, onSource, onRun, extra }: {
+export function Workflows({ documents, selected, details, onSelect, onSource, onRun, extra, rfq }: {
   documents: Document[]; selected?: Document; details?: Details; onSelect: (id: string) => void;
-  onSource: OpenSource; onRun: () => void; extra?: React.ReactNode;
+  onSource: OpenSource; onRun: () => void; extra?: React.ReactNode; rfq?: React.ReactNode;
 }) {
   const [result, setResult] = useState<{ id: string; data: RecordResult | null }>();
   const [busy, setBusy] = useState(false);
@@ -108,9 +108,9 @@ export function Workflows({ documents, selected, details, onSelect, onSource, on
 
   const StatusIcon = shown?.decision === 'pass' ? CircleCheck : shown?.decision === 'fail' ? CircleX : TriangleAlert;
   return <div className="view-body">
-    <header className="page-heading"><h1>Workflows</h1><p>Run a document checklist or reconcile related procurement records.</p></header>
-    <nav className="tabs workflow-tabs" aria-label="Workflow type"><button className={tab === 'checklist' ? 'active' : ''} onClick={() => setTab('checklist')}><ListChecks size={16}/> Document checklist</button>{extra && <button className={tab === 'reconcile' ? 'active' : ''} onClick={() => setTab('reconcile')}>Invoice reconciliation</button>}</nav>
-    {tab === 'reconcile' ? extra : <>
+    <header className="page-heading"><h1>Workflows</h1><p>Review your documents, reconcile invoices, or qualify a customer enquiry.</p></header>
+    <nav className="tabs workflow-tabs" aria-label="Workflow type"><button className={tab === 'checklist' ? 'active' : ''} onClick={() => setTab('checklist')}><ListChecks size={16}/> Document checklist</button>{extra && <button className={tab === 'reconcile' ? 'active' : ''} onClick={() => setTab('reconcile')}>Invoice reconciliation</button>}{rfq && <button className={tab === 'rfq' ? 'active' : ''} onClick={() => setTab('rfq')}>RFQ Intelligence</button>}</nav>
+    {tab === 'reconcile' ? extra : tab === 'rfq' ? rfq : <>
       <div className="control-card">
         <DocumentSelect value={id ?? ''} documents={documents} onSelect={value => {onSelect(value); setProblem('');}}/>
         {details?.instruction && <p className="checklist-instruction">{details.instruction}</p>}

@@ -8,6 +8,7 @@ import { PdfViewer } from './evidence';
 import { Library } from './library';
 import { Extraction, Workflows } from './studio';
 import { Reconciliation } from './reconciliation';
+import { RFQ } from './rfq';
 
 const tabs = [
   { key: 'analyst', name: 'Document Analyst', icon: MessageSquare },
@@ -185,7 +186,7 @@ export default function Workspace() {
           {view === 'analyst' && <Analyst key={activeArchive || activeThread || 'new'} saved={activeSaved} documents={documents} scope={selectedScope} thread={thread} pending={pending} problem={problem} onSource={open} onLibrary={() => {setSelectedId(selectedScope.find(id => !documents.find(doc => doc.doc_id === id)?.ai_analysis_enabled) ?? ''); navigate('library');}} onScope={newScope => {if (thread?.turns.length) start(newScope); else setScope(newScope);}} onStart={() => start(activeSaved?.citations.map(cite => cite.doc_id).filter((id, index, ids) => ids.indexOf(id) === index) ?? [])} onSend={send}/>}
           {view === 'library' && <Library documents={documents} selected={selected} details={details} options={options} job={job} percent={percent} onSelect={doc => setSelectedId(doc.doc_id)} onUpload={upload} onCancel={cancel} onChange={refresh} onSource={open}/>}
           {view === 'extraction' && <Extraction documents={documents} selected={selected} details={details} saved={archive} onSelect={setSelectedId} onSource={open} onRun={refresh}/>}
-          {view === 'workflows' && <Workflows documents={documents} selected={selected} details={details} onSelect={setSelectedId} onSource={open} onRun={refresh} extra={<Reconciliation documents={documents} job={job} percent={percent} uploadError={uploadError} onUpload={upload} onCancel={cancel} onSource={open}/>}/>}
+          {view === 'workflows' && <Workflows documents={documents} selected={selected} details={details} onSelect={setSelectedId} onSource={open} onRun={refresh} rfq={<RFQ documents={documents} onSource={open} onRun={refresh}/>} extra={<Reconciliation documents={documents} job={job} percent={percent} uploadError={uploadError} onUpload={upload} onCancel={cancel} onSource={open}/>}/>}
           {view === 'settings' && <div className="view-body"><header className="page-heading"><h1>Settings</h1><p>Review the local workspace, analysis access, and verification details.</p></header>
             <section className="settings-section"><h2>Workspace</h2><dl><div><dt>Analysis provider</dt><dd>{options?.provider === 'cursor_composer' ? 'Cursor Composer' : options?.provider ?? 'Unavailable'}</dd></div><div><dt>Local allowance</dt><dd>{usage === undefined ? 'Unavailable' : `${usage} remaining · ${options?.used} of ${options?.allowance} used`}</dd></div><div><dt>Documents</dt><dd>{documents.length} indexed</dd></div><div><dt>Upload limits</dt><dd>{options?.max_pages ?? '—'} pages · {options?.max_upload_mb ?? '—'} MB</dd></div></dl></section>
             <section className="settings-section"><h2>Evaluation and diagnostics</h2><p>Recorded retrieval evaluation on eight held-out questions from the synthetic sample corpus.</p>

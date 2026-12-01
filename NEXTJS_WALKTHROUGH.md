@@ -43,3 +43,13 @@ DIW_CURSOR_AI_ALWAYS_ON=0 python -m streamlit run app/streamlit_app.py --server.
 - Acceptance runs were `run-144c3321-eddd-4618-bc02-aa82a57520cd` and `run-832736d7-c5bf-4ba8-924b-f010220fed56`. The ledger moved from 12 to 14 used of 30. The first response cited both source PDFs. The follow-up used the first response's signed history and cited the page 40 quantity.
 - Reconciliation reads structured indexed tables and explicit purchase order and contract references. It supports common column headings, unit aliases, and explicit currencies. Missing and ambiguous evidence needs review. Free-form terms, custom line layouts, unit conversions, and pooled quantities across multiple invoices require human review.
 - Conversation grouping is stored in the browser. Individual genuine answers are preserved in the backend ledger. Starting a new conversation renews signed context after a backend restart.
+
+## Manufacturing RFQ demo
+
+Open **Workflows → RFQ Intelligence**. Paste the [synthetic Canco enquiry](samples/rfq/canco-synthetic-enquiry.txt), select the indexed Canco chemical anchor catalogue, and confirm that the enquiry and selected excerpts are authorized for external analysis. For the tested result, select the Canco entry under **Saved RFQ reports**. Saved reports can be reopened and exported without running Composer.
+
+Open the thread diameter, grade, finish and length evidence. The M20 diameter fits the listed range. The catalogue lists property class 8.8 and shows HDG in its materials/options row. The full 250 mm configuration, stock availability and engineering suitability require separate review.
+
+The [independent catalogue](samples/rfq/independent-technical-catalogue.pdf) pairs with the [supported enquiry](samples/rfq/independent-supported-enquiry.txt) and [exceptions enquiry PDF](samples/rfq/independent-exceptions-enquiry.pdf). The supported enquiry has one exact guide-roller catalogue row. The exceptions enquiry requests a conflicting finish and a radial load the catalogue cannot establish.
+
+RFQ accepts one pasted enquiry up to 8,000 characters or one fully indexed enquiry PDF within the text budget, and up to four catalogues. Exact matches require one explicit indexed table row containing the requested identity and options. The report still requires human review for engineering suitability or commercial commitments.

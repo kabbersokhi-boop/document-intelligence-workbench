@@ -308,3 +308,19 @@ input[type=checkbox]{accent-color:var(--forest);width:15px;height:15px}
 .reconcile-sources{display:flex;flex-wrap:wrap;gap:3px;margin-top:5px}
 .matched-note{color:var(--positive)}
 @media(max-width:620px){.reconcile-documents{grid-template-columns:1fr}.reconcile-form .section-heading{align-items:flex-start}}
+
+.rfq-form fieldset { border: 0; padding: 0; margin: 0 0 18px; min-width: 0; }
+.rfq-form legend { font-weight: 650; margin-bottom: 8px; padding: 0; }
+.rfq-method { display: flex; flex-wrap: wrap; gap: 10px 24px; margin-bottom: 12px; }
+.rfq-catalogues { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 7px 18px; max-height: 185px; overflow: auto; padding: 2px; }
+.rfq-catalogues .check { overflow-wrap: anywhere; min-width: 0; }
+.rfq-approval { max-width: 560px; }
+.rfq-saved { margin-top: 18px; }
+.rfq-table td { vertical-align: top; }
+.rfq-table td small { display: block; margin-bottom: 4px; }
+.rfq-table td:nth-child(4) { min-width: 210px; white-space: pre-line; overflow-wrap: anywhere; }
+.rfq-table .source-pill { margin-top: 6px; }
+.rfq-questions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 16px; }
+.rfq-questions > div { padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; }
+.rfq-questions h3 { margin: 0; }
+.rfq-questions ul { margin-bottom: 0; padding-left: 20px; }
