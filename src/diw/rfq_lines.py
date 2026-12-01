@@ -111,12 +111,13 @@ def _count(items: list[Item]) -> list[Item]:
     return items
 
 
-def _table_items(record: DocumentRecord) -> list[Item]:
+def _table_items(record: DocumentRecord, warnings: list[str]) -> list[Item]:
     items = []
     for chunk in record.chunks:
         if not chunk.table_rows:
-            if any({"product", "quantity"} <= item.values.keys() for item in _text_items(chunk.text)):
-                raise RFQInputError(f"Page {chunk.page_start} mixes separate prose items and BOQ tables. Review them separately.")
+            # BOQ tables can coexist with cover text, but prose might contain
+            # extra items. Surface it alongside the extracted table rows.
+            _warn_unassigned(chunk.text, warnings, Excerpt(chunk, record), outside_table=True)
             continue
         columns = chunk.table_columns or []
         fields = [_column(column) for column in columns]
@@ -169,26 +170,66 @@ def _split_quantity(values: dict[str, str], notes: list[str]) -> None:
         values["unit"] = match[2]
 
 
-def _text_items(text: str, source: Excerpt | None = None) -> list[Item]:
-    blocks: list[tuple[str, str]] = []
-    for line in text.splitlines():
-        line = line.strip()
+def _item_start(line: str) -> tuple[str | None, str] | None:
+    match = _LINE.fullmatch(line)
+    if match:
+        # Some PDF list parsers prepend a bullet to an existing line number.
+        nested = _LINE.fullmatch(match["body"]) if not match["ref"] else None
+        if nested and nested["ref"]:
+            return nested["ref"], nested["body"]
+        return match["ref"], match["body"]
+
+    first = line.split(";", 1)[0].strip()
+    labels = {_column(label) for label, _ in _LABELLED.findall(line)}
+    if ("product" in labels or _LEADING_QTY.fullmatch(first)
+            or ("quantity" in labels and ("sku" in labels or (first != line and not _LABELLED.match(first))))):
+        return None, line
+    return None
+
+
+def _warn_unassigned(text: str, warnings: list[str], source: Excerpt | None, *,
+                     outside_table: bool = False) -> None:
+    if outside_table:
+        lines = [" ".join(text.split())[:180]] if text.strip() else []
+        message = "Text outside the BOQ table was not assessed. Check for additional requirements"
+    else:
+        lines = [text]
+        message = "Unidentified BOQ line was not assessed. Number or bullet it if it is a separate requirement"
+    if lines:
+        location = f" (PDF page {source.chunk.page_start})" if source else ""
+        warnings.append(f"{message}{location}. " + " | ".join(lines))
+
+
+def _is_continuation(line: str) -> bool:
+    parts = [part.strip() for part in line.split(";") if part.strip()]
+    return bool(parts) and all(
+        (match := _LABELLED.fullmatch(part)) and _column(match[1]) in FIELDS for part in parts
+    )
+
+
+def _text_items(text: str, source: Excerpt | None = None, *, warnings: list[str] | None = None) -> list[Item]:
+    blocks: list[tuple[str, str, str]] = []
+    active = False
+    for line_number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
         if not line:
             continue
-        match = _LINE.fullmatch(line)
-        if match:
-            # Some PDF list parsers prepend a bullet to an existing line number.
-            nested = _LINE.fullmatch(match["body"]) if not match["ref"] else None
-            reference = match["ref"] or (nested["ref"] if nested else None)
-            blocks.append((reference or f"Line {len(blocks) + 1}", line))
-        elif blocks:
-            ref, quote = blocks[-1]
-            blocks[-1] = ref, quote + "\n" + line
+        start = _item_start(line)
+        if start is not None:
+            reference, body = start
+            blocks.append((reference or f"Line {len(blocks) + 1}", line, body))
+            active = True
+        elif active and _is_continuation(line):
+            reference, quote, body = blocks[-1]
+            blocks[-1] = reference, quote + "\n" + line, body + "\n" + line
+        else:
+            # Reset the item boundary so any fields after an unclassified
+            # line cannot be assigned to the preceding product.
+            active = False
+            if warnings is not None:
+                _warn_unassigned(f"Line {line_number}: {line[:160]}", warnings, source)
     items = []
-    for reference, quote in blocks:
-        match = _LINE.fullmatch(quote.splitlines()[0])
-        nested = _LINE.fullmatch(match["body"]) if not match["ref"] else None
-        body = (nested["body"] if nested and nested["ref"] else match["body"]) + quote[len(quote.splitlines()[0]):]
+    for reference, quote, body in blocks:
         values = {}
         for label, value in _LABELLED.findall(body):
             field = _column(label)
@@ -218,36 +259,34 @@ def _text_items(text: str, source: Excerpt | None = None) -> list[Item]:
 
 def is_multi_enquiry(text: str, record: DocumentRecord | None = None) -> bool:
     if not record:
-        return sum(bool(_LINE.fullmatch(line)) for line in text.splitlines()) > 1
+        return sum(_item_start(line.strip()) is not None for line in text.splitlines()) > 1
     count = 0
     for chunk in record.chunks:
         columns = {_column(column) for column in chunk.table_columns or []}
         if "product" in columns and columns & {"reference", "quantity", "sku"}:
             count += sum(any(_present(cell) for cell in row) for row in chunk.table_rows or [])
         elif not chunk.table_rows:
-            count += sum(bool(_LINE.fullmatch(line)) for line in chunk.text.splitlines())
+            count += sum(_item_start(line.strip()) is not None for line in chunk.text.splitlines())
         if count > 1:
             return True
     return False
 
 
-def extract_items(text: str, record: DocumentRecord | None = None) -> list[Item]:
+def extract_items(text: str, record: DocumentRecord | None = None, *,
+                  warnings: list[str] | None = None) -> list[Item]:
+    warnings = warnings if warnings is not None else []
     if not record:
-        return _count(_text_items(text))
+        return _count(_text_items(text, warnings=warnings))
     if record.truncated or record.pages_failed or not record.chunks:
         raise RFQInputError("This enquiry PDF is incompletely indexed. Review the coverage or paste the requested lines.")
     if any(chunk.table_rows for chunk in record.chunks):
-        return _count(_table_items(record))
+        return _count(_table_items(record, warnings))
     items = []
     for chunk in record.chunks:
-        fragments = _text_items(chunk.text, Excerpt(chunk, record))
+        fragments = _text_items(chunk.text, Excerpt(chunk, record), warnings=warnings)
         for item in fragments:
             item.id = f"i{len(items) + 1:02}"
             items.append(item)
-        # A block without identifiable lines might contain continuation text.
-        # Require numbered/bulleted lines for prose PDFs with uncertain boundaries.
-        if not fragments and chunk.page_start > 1 and len(chunk.text.split()) > 12:
-            raise RFQInputError(f"Item boundaries could not be verified on page {chunk.page_start}. Use a BOQ table or paste the numbered items.")
     return _count(items)
 
 
@@ -514,9 +553,12 @@ def _semantic_handoff(bench, items, findings, candidates, citations, register):
         return {}, "No unresolved item fit the Composer evidence budget." if eligible or any(
             finding["evidence_budget_limited"] for finding in findings) else "The local review resolved all items."
 
-    llm = bench.generator().llm
-    raw = llm.complete([{"role": "system", "content": _RULES}, {"role": "user", "content": _payload(packet)}],
-                       temperature=0, max_tokens=1600, json_mode=True)
+    try:
+        llm = bench.generator().llm
+        raw = llm.complete([{"role": "system", "content": _RULES}, {"role": "user", "content": _payload(packet)}],
+                           temperature=0, max_tokens=1600, json_mode=True)
+    except (GenerationError, OSError):
+        return {}, "Composer handoff was unavailable. The local findings are shown and saved. Check Settings for current run usage."
     notice = ""
     try:
         notes = parse_json_object(raw).get("notes")
@@ -549,9 +591,12 @@ def _semantic_handoff(bench, items, findings, candidates, citations, register):
                 }
         if not any(finding.get("composer_handoff") for finding in findings):
             notice = "Composer returned no handoff notes with verifiable item-level evidence."
-    receipt = llm.record_sources(list(citations.values()), answer="", document="Multi-item RFQ",
-                                 question="Multi-item RFQ handoff", warnings=[notice] if notice else []) \
-        if hasattr(llm, "record_sources") else {}
+    try:
+        receipt = llm.record_sources(list(citations.values()), answer="", document="Multi-item RFQ",
+                                     question="Multi-item RFQ handoff", warnings=[notice] if notice else []) \
+            if hasattr(llm, "record_sources") else {}
+    except (GenerationError, OSError):
+        return {}, "The Composer receipt could not be attached. The review is saved. Check Settings for current run usage."
     return receipt, notice
 
 
@@ -562,12 +607,14 @@ def analyse_lines(bench, enquiry_text, enquiry_id, catalogue_ids, approved_docum
         if any(not bench._matches_local_pdf(record) for record in records.values()):
             raise RFQInputError("A selected PDF could not be verified. Upload the same document again.")
         if use_composer:
-            if bench.settings.llm_provider != "cursor_composer":
-                raise GenerationError("Composer handoff requires the configured Composer provider.")
             if approved_documents != {doc_id: record.sha256 for doc_id, record in records.items()}:
                 raise CloudAccessError("Confirm permission for the exact documents selected for this review.")
         enquiry = records.get(enquiry_id)
-        items = extract_items(enquiry_text, enquiry)
+        input_warnings = []
+        items = extract_items(enquiry_text, enquiry, warnings=input_warnings)
+        if len(input_warnings) > MAX_ITEMS:
+            omitted = len(input_warnings) - MAX_ITEMS
+            input_warnings = input_warnings[:MAX_ITEMS] + [f"{omitted} additional unassessed excerpts. Check the source document."]
         catalogues = [records[doc_id] for doc_id in catalogue_ids]
         citations = {}
         registered = {}
@@ -606,7 +653,12 @@ def analyse_lines(bench, enquiry_text, enquiry_id, catalogue_ids, approved_docum
             finding["related_sources"] = [cite(excerpt) for excerpt in related]
             candidates.append(related)
 
-        receipt, notice = _semantic_handoff(bench, items, findings, candidates, citations, register) if use_composer else ({}, "")
+        receipt, notice = {}, ""
+        if use_composer:
+            if bench.settings.llm_provider == "cursor_composer":
+                receipt, notice = _semantic_handoff(bench, items, findings, candidates, citations, register)
+            else:
+                notice = "Composer is not configured. The local findings are shown and saved."
         questions = [{"item_id": item["id"], "reference": item["reference"], "question": question}
                      for item in findings for question in item["customer_questions"]]
         handoff = [{"item_id": item["id"], "reference": item["reference"], "question": question}
@@ -625,5 +677,5 @@ def analyse_lines(bench, enquiry_text, enquiry_id, catalogue_ids, approved_docum
                 "engineering": sum(bool(item["engineering_questions"] or item.get("composer_handoff")) for item in findings),
             },
             "overall": "conflict" if any(item["overall"] == "conflict" for item in findings) else "review_required",
-            "citations": citations, "receipt": receipt, "composer_notice": notice,
+            "citations": citations, "receipt": receipt, "composer_notice": notice, "input_warnings": input_warnings,
         }

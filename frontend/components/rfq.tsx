@@ -6,7 +6,7 @@ import { api, Citation, csv, Document, download, message, OpenSource, post, Rece
 import { DocumentSelect, RunDetails } from './studio';
 
 const statuses: Record<string, string> = {
-  confirmed_match: 'Confirmed match',
+  confirmed_match: 'Catalogue match',
   provided: 'Provided by customer',
   within_range: 'Within listed range',
   listed_separately: 'Listed separately',
@@ -16,6 +16,8 @@ const statuses: Record<string, string> = {
   engineering_review: 'Engineering review required',
   review_required: 'Review required',
 };
+
+const catalogueScope = 'Catalogue evidence only. Verify engineering approval, stock availability and authorization to quote separately.';
 
 type ReviewRow = {
   field: string; label: string; value: string | null; status: string;
@@ -40,7 +42,7 @@ type LineReview = {
 type MultiReport = SavedReport & {
   review_mode: 'multi'; summary: ReviewCounts; enquiry_filename: string | null; items: LineReview[];
   customer_questions: Question[]; engineering_handoff: Question[];
-  citations: Record<string, Citation>; receipt: Receipt; composer_notice: string;
+  citations: Record<string, Citation>; receipt: Receipt; composer_notice: string; input_warnings?: string[];
 };
 type Report = SingleReport | MultiReport;
 
@@ -66,10 +68,10 @@ function exportCsv(report: SingleReport) {
   }
   return csv([
     ['Requirement', 'Requested value', 'Finding', 'Catalogue quotation', 'Catalogue source', 'Enquiry quotation', 'Enquiry source',
-      'Overall review', 'Exact configuration', 'Questions for customer', 'Questions for engineering'],
+      'Overall review', 'Exact configuration', 'Questions for customer', 'Questions for engineering', 'Review scope'],
     ...report.requirements.map(row => [row.label, row.value, statuses[row.status], row.catalogue_quote, source(row.catalogue_source),
       row.customer_quote, source(row.customer_source), statuses[report.overall], statuses[report.configuration],
-      report.customer_questions.join(' | '), report.engineering_questions.join(' | ')]),
+      report.customer_questions.join(' | '), report.engineering_questions.join(' | '), catalogueScope]),
   ]);
 }
 
@@ -87,6 +89,7 @@ function ReportView({ report, onSource }: { report: SingleReport; onSource: Open
       </div>
     </div>
     <div className="section-heading section-space"><div><h2>Enquiry review</h2><small>{report.catalogues.join(' · ')}</small></div></div>
+    <p className="notice">{catalogueScope}</p>
     <div className="table-wrap"><table className="data-table rfq-table">
       <thead><tr><th>Requirement</th><th>Customer request</th><th>Catalogue finding</th><th>Catalogue evidence</th></tr></thead>
       <tbody>{report.requirements.map(row => <tr key={row.field}>
@@ -100,7 +103,6 @@ function ReportView({ report, onSource }: { report: SingleReport; onSource: Open
       <div><h3>Questions for the customer</h3>{report.customer_questions.length ? <ul>{report.customer_questions.map(q => <li key={q}>{q}</li>)}</ul> : <p>None identified.</p>}</div>
       <div><h3>Questions for engineering</h3>{report.engineering_questions.length ? <ul>{report.engineering_questions.map(q => <li key={q}>{q}</li>)}</ul> : <p>None identified.</p>}</div>
     </div>
-    <p className="notice">Confirm stock, pricing and delivery separately. Technical suitability requires engineering approval.</p>
     <RunDetails result={report}/>
   </section>;
 }
@@ -217,7 +219,7 @@ function exportMultiCsv(report: MultiReport) {
   return csv([
     ['Item ID', 'Customer line', 'Product', 'Quantity', 'Unit', 'Item disposition', 'Documented configuration',
       'Requirement', 'Customer value', 'Finding', 'Catalogue quote', 'Catalogue source', 'Customer quote', 'Customer source',
-      'Customer clarification', 'Engineering handoff', 'Handoff evidence', 'Related catalogue evidence', 'Evidence budget limited'],
+      'Customer clarification', 'Engineering handoff', 'Handoff evidence', 'Related catalogue evidence', 'Evidence budget limited', 'Review scope', 'Input warnings'],
     ...report.items.flatMap(item => {
       const questions = report.customer_questions.filter(entry => entry.item_id === item.id);
       const notes = report.engineering_handoff.filter(entry => entry.item_id === item.id);
@@ -227,7 +229,7 @@ function exportMultiCsv(report: MultiReport) {
         item.customer_quote, source(item.customer_source), questions.map(entry => entry.question).join(' | '),
         notes.map(entry => entry.question).join(' | '),
         notes.filter(entry => entry.source).map(entry => [source(entry.source), entry.quote].join(' · ')).join(' | '),
-        item.related_sources.map(source).join(' | '), item.evidence_budget_limited ? 'Yes' : 'No',
+        item.related_sources.map(source).join(' | '), item.evidence_budget_limited ? 'Yes' : 'No', catalogueScope, report.input_warnings?.join(' | '),
       ]);
     }),
   ]);
@@ -245,6 +247,11 @@ function MultiReportView({ report, onSource }: { report: MultiReport; onSource: 
         <button className="button small secondary" onClick={() => download('rfq-boq-review.json', JSON.stringify(report, null, 2), 'application/json')}><Download size={15}/> JSON</button>
       </div>
     </div>
+    <p className="notice">{catalogueScope}</p>
+    {Boolean(report.input_warnings?.length) && <div className="notice" role="status">
+      <strong>Check enquiry coverage</strong>
+      <ul>{report.input_warnings?.map((warning, index) => <li key={index}>{warning}</li>)}</ul>
+    </div>}
     <dl className="rfq-summary">
       {([
         ['Total line items', report.summary.total], ['Documented configurations', report.summary.confirmed],
@@ -295,7 +302,6 @@ function MultiReportView({ report, onSource }: { report: MultiReport; onSource: 
       <QuestionList title="Engineering handoff" entries={report.engineering_handoff} report={report} onSource={onSource}/>
     </div>
     {report.composer_notice && <p className="notice">{report.composer_notice}</p>}
-    <p className="notice">A documented configuration still requires commercial and engineering approval before quoting.</p>
     <RunDetails result={report}/>
   </section>;
 }

@@ -188,3 +188,67 @@ def test_indexed_numbered_requirements_keep_original_line_and_do_not_guess_units
     assert second.values["quantity"] == "6" and second.values["unit"] == "sets"
     assert first.source.record.doc_id == second.source.record.doc_id == record.doc_id
     assert "VR-160" not in first.quote
+
+
+def test_mixed_lines_are_separated_and_unidentified_text_is_warned(tmp_path):
+    app, _, llm, (catalogue, _), _ = fixture(tmp_path)
+    response = app.post("/workspace/rfq", json={
+        "review_mode": "multi", "catalogue_ids": [catalogue.doc_id],
+        "enquiry_text": (
+            "1. Product: Guide roller; Qty: 24 pcs; Length: 40 mm\n"
+            "SKU: VR-140\n"
+            "Retaining collar; SKU: VC-085; Qty: 15 pcs; Length: 25 mm\n"
+            "Include the spacer described in the drawing\n"
+            "Grade: A9\n"
+            "2. 2 kits of Pivot pin; SKU: VP-207"
+        ),
+    })
+    assert response.status_code == 200
+    report = response.json()
+    assert [item["description"] for item in report["items"]] == ["Guide roller", "Retaining collar", "Pivot pin"]
+    assert [item["quantity"] for item in report["items"]] == ["24", "15", "2"]
+    assert report["items"][0]["configuration"] == "confirmed_match"
+    assert "A9" not in report["items"][1]["customer_quote"]
+    assert len(report["input_warnings"]) == 2
+    assert "Line 4: Include the spacer" in report["input_warnings"][0]
+    assert "Line 5: Grade: A9" in report["input_warnings"][1]
+    assert app.get(f"/workspace/rfq/{report['id']}").json() == report
+    assert llm.packets == []
+
+
+def test_boq_table_warns_about_separate_prose(tmp_path):
+    _, bench, _, _, _ = fixture(tmp_path)
+    record = bench.index_parsed([
+        ParsedBlock("table", "", 1, table_columns=HEADER, table_rows=ROWS),
+        ParsedBlock("text", "An additional threaded plug is shown in the customer drawing.", 2),
+    ], filename="table-with-prose.pdf", page_count=2)
+    warnings = []
+    items = extract_items("", record, warnings=warnings)
+    assert len(items) == len(ROWS)
+    assert len(warnings) == 1 and "page 2" in warnings[0]
+    assert "additional threaded plug" in warnings[0]
+
+
+def test_optional_handoff_timeout_preserves_and_saves_local_result(tmp_path, monkeypatch):
+    from diw.generation import GenerationError
+
+    app, _, llm, _, payload = fixture(tmp_path)
+    local = app.post("/workspace/rfq", json=payload).json()
+    attempts = []
+
+    def timeout(*args, **kwargs):
+        attempts.append(1)
+        raise GenerationError("Timed out")
+
+    monkeypatch.setattr(llm, "complete", timeout)
+    result = app.post("/workspace/rfq", json=payload | {"use_composer": True, "authorized_to_share": True})
+    assert result.status_code == 200
+    report = result.json()
+    assert attempts == [1]
+    for key in ("items", "summary", "engineering_handoff", "customer_questions", "citations"):
+        assert report[key] == local[key]
+    assert report["receipt"] == {}
+    assert "handoff was unavailable" in report["composer_notice"]
+    assert app.get(f"/workspace/rfq/{report['id']}").json() == report
+    assert app.post("/workspace/rfq", json=payload | {"use_composer": True}).status_code == 403
+    assert attempts == [1]
