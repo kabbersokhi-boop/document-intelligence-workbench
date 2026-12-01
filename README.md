@@ -1,54 +1,50 @@
-# Document Intelligence Workbench
+# Papertrail
 
-Upload a PDF, including a scan or a page with a real table. Then either ask questions that come back with page and section citations, or extract a summary and structured fields. Tables in the JSON result are the parser grid, not a paragraph the model retyped.
+**Document intelligence and evidence-backed business workflows.**
 
-The pipeline is local until you ask for an answer. Parsing, embeddings, and the index never leave the machine. Generation calls [Groq](https://console.groq.com/docs/quickstart) with `GROQ_API_KEY`.
+Papertrail is a local-first PDF workspace for finding information, extracting structured records and reviewing requirements across business documents. It combines retrieval-augmented generation (RAG), document layout analysis and deterministic checks. The application is a working single-workspace prototype, not a hosted enterprise service.
+
+## Capabilities
+
+| Workspace | Capability |
+| --- | --- |
+| Document Library | Upload digital and scanned PDFs; inspect page coverage, classify documents, correct classifications without reindexing, and search locally. |
+| Document Analyst | Ask contextual questions across selected documents with page-linked citations and saved answers. |
+| Extraction Studio | Summarize documents, extract cited fields, inspect original table grids and export structured results. |
+| Document checklist | Run type-specific extraction and evidence validation, with accepted and review-required fields. |
+| Invoice reconciliation | Compare an invoice, purchase order and contract using explicit references, quantities, currencies and unit prices. |
+| RFQ Intelligence | Review single-item enquiries or multi-item bills of quantities against technical catalogues; distinguish exact documented configurations, listed options, conflicts and missing evidence. Export and reopen review reports. |
+
+RFQ assessments are technical evidence reviews, not stock checks, engineering approvals or authorization to quote. Invoice reconciliation and the core multi-item RFQ assessment run locally without generative inference. Optional LLM assistance can support an engineering handoff.
 
 ## Architecture
 
+```mermaid
+flowchart TD
+  UI[Next.js / React workspace] --> API[FastAPI]
+  API --> P[PDFium and Docling: text, layout, OCR, tables]
+  P --> C[Structure-aware chunks and source geometry]
+  C --> I[Local NumPy vectors and JSON metadata]
+  API --> R[Hybrid retrieval: BGE + BM25 + RRF]
+  I --> R
+  R --> G[Configured inference provider]
+  R --> D[Deterministic workflow rules]
+  G --> V[Evidence and field validation]
+  D --> V
+  V --> UI
 ```
-PDF
- → Docling (OCR on by default, TableFormer accurate)
- → reading-order blocks (heading, text, list, caption, table grid)
- → section-aware chunks
- → BAAI/bge-small-en-v1.5  +  BM25
- → reciprocal rank fusion, then a small cross-encoder
- → Groq chat completions
- → citation check against the chunk ids that were actually sent
-```
 
-A library question searches each document on its own, then re-ranks that pool by embedding cosine and by query-token overlap. Chunk ids restart in every file, so the library prompt uses `s00`, `s01`, … and maps them back to a file and a chunk.
+- **Ingestion:** direct text extraction for straightforward digital pages; Docling layout recognition, OCR and table structure recognition for complex pages. Parsing records readable, blank, failed and unprocessed pages. Tables retain column labels and row boundaries.
+- **Retrieval:** BAAI/bge-small-en-v1.5 embeddings, exact similarity over normalized NumPy vectors, BM25 keyword matching, reciprocal rank fusion, and an optional MiniLM cross-encoder. Explicit identifiers, requested pages and paired cross-document evidence help retrieve technical facts.
+- **Grounding:** retrieved chunks carry document identity, page and section metadata, table cells and available bounding boxes. The browser opens the original PDF at a cited page and highlights evidence where coordinates are available. Citation existence does not guarantee correct interpretation.
+- **Persistence:** original PDFs, indexes, metadata, approvals and workflow records are stored locally. There is no dedicated vector database. Atomic index writes and memory-mapped vector files support repeated queries without re-embedding.
+- **Inference:** configurable Groq, xAI and Cursor Composer adapters. The document pipeline is independent of the generation provider. With Composer, selected excerpts and questions are submitted to a dedicated configured cloud agent; the local ledger records run state and saved results.
 
-| Stage | Module | What it owns |
-| --- | --- | --- |
-| Parse | `src/diw/parsing.py` | Docling only. Emits `ParsedBlock`. |
-| Chunk | `src/diw/chunking.py` | Heading stack, text windows, row-wise table splits. |
-| Retrieve | `src/diw/retrieval.py` | Dense, BM25, RRF, library fusion, optional rerank. |
-| Generate | `src/diw/generation.py` | Prompts, provider client, citation filter, JSON fields. |
-| Workflow | `src/diw/workflows.py` | Class-specific extract instruction, saved as `workflow.json`. |
-| API | `src/diw/api.py` | Local FastAPI: health, upload, query, workflow. |
-| Index | `src/diw/store.py`, `pipeline.py` | `data/index/<id>/document.json` and `embeddings.npy`. |
-| UI | `app/streamlit_app.py` | Upload, one-document chat, library chat, extract, chunk inspector. |
+## Getting started
 
-The generator talks to a chat-completions client. `GroqChatLLM` is the default. `DIW_LLM_PROVIDER=xai` sends the same prompts to SpaceXAI at `https://api.x.ai/v1` (`XAI_API_KEY`, model `grok-4.7`) without touching retrieval or citations.
+Requirements: Python 3.10–3.14 (use Python 3.12 where practical), Node.js 20.9 or newer, and sufficient disk space and RAM for CPU-based document models. Initial model downloads require network access.
 
-## Design decisions
-
-**Tables stay grids.** Docling's TableFormer export becomes `columns` and `rows` on the block. The chunker never splits a row. If a table is too long for one chunk, each part repeats the header and records `table part i/n`. Structured extraction copies those rows into the result. The model is told not to emit a tables array. A wrong number in a fee schedule is usually a regeneration error, so the grid bypasses the model.
-
-**Hybrid retrieval, light rerank.** Fees, party names, and cell strings are lexical. Paraphrases are not. BM25 and cosine search each return a candidate list. Reciprocal rank fusion merges them without pretending the raw scores share a scale. `cross-encoder/ms-marco-MiniLM-L-6-v2` reorders that short list. If the reranker cannot load, search still returns the fused list.
-
-**Citations are ids, not free-typed page numbers.** Every chunk is `c000`, `c001`, … before the prompt is built. The model may cite only those ids. `resolve_citations` drops anything else, and the UI says so. Each kept id expands to page, section path, and, for a table, the grid. Retrieved chunks are listed separately from the sentences the model chose to cite, so a missed bracket does not hide the evidence. Quotes on extracted fields are checked as substrings of the cited chunk.
-
-**Hard pages do not fail the upload.** The whole PDF is converted first. If that throws, or if it yields almost no text, the parser walks page by page and records which pages failed. Uploads stop at `DIW_MAX_PAGES` (default 30) and 30 MB, with an explicit note. Documents with very little text, or with half their pages failed, surface a reading note instead of a silent empty chat.
-
-**Classification is a cue counter.** Invoice, contract, technical, procedure, report, form, correspondence, or other. It does not call the LLM. Two matching cues are required, otherwise the label stays `other`. **Run class workflow** uses that label to pick an extraction instruction and writes `workflow.json` next to the index. Ingest itself does not call the model.
-
-**Library citations cannot be bare chunk ids.** `c000` exists in every file. A library answer cites `s00` style aliases, and each citation carries the filename and document id. **Show on page** opens that file.
-
-## Run
-
-Python 3.10–3.14. CPU PyTorch is enough.
+From the repository root:
 
 ```bash
 python3.12 -m venv .venv
@@ -56,96 +52,101 @@ source .venv/bin/activate
 pip install -r requirements.txt
 pip install -e ".[dev]"
 cp .env.example .env
-# edit GROQ_API_KEY
-streamlit run app/streamlit_app.py
 ```
 
-The browser opens a two-column workbench: the PDF page on the left, chat and extraction on the right. **Index the sample agreement** loads the bundled contract. **Index the Helios library** loads the four company documents and the Docling technical report. The sidebar **Ask** switch is **This document** or **Library**. After an answer, **Show on page** highlights the cited region.
+Configure the generation provider in the server-side `.env` if you intend to use generative analysis. Upload, indexing, local search and deterministic workflows do not require an inference API key.
 
-The same index is exposed locally, without a public URL:
+Run the backend (one model-owning process):
 
 ```bash
-PYTHONPATH=src uvicorn diw.api:create_app --factory --host 127.0.0.1 --port 8000
+PYTHONPATH=src python -m uvicorn diw.api:create_app --factory --host 127.0.0.1 --port 8101
 ```
 
-`GET /health`, `GET /documents`, `POST /documents`, `POST /query` (omit `doc_id` to search the library), and `POST /documents/{id}/workflow`. `Dockerfile` is the container shape for that API. It is not published to a registry, and this repo does not deploy to AWS, Azure, or Google Cloud.
-
-The first PDF download is about 0.5 GB of Docling weights, plus the embedding model (~130 MB) and the reranker (~80 MB). They cache under your Hugging Face directory.
-
-Indexing works with no API key. Chat and extract need one.
+In a second terminal:
 
 ```bash
-python -m diw.doctor          # key present? sample questions retrieved?
+cd frontend
+npm ci
+npm run build
+npm run start -- --hostname 127.0.0.1 --port 3100
+```
+
+Open [http://localhost:3100](http://localhost:3100). The Next.js server proxies the backend using `DIW_BACKEND_URL` (default `http://127.0.0.1:8101`). FastAPI's API reference is available at [http://127.0.0.1:8101/docs](http://127.0.0.1:8101/docs).
+
+### Configuration
+
+See [`.env.example`](.env.example) for supported settings.
+
+| Setting | Purpose |
+| --- | --- |
+| `DIW_LLM_PROVIDER` | Choose `groq` (default), `xai` or `cursor_composer`. |
+| `GROQ_API_KEY`, `XAI_API_KEY` | Server-side provider credentials. Choose a model your account can access. |
+| `DIW_DATA_DIR` | Local workspace directory (default `data/`). |
+| `DIW_EMBED_MODEL`, `DIW_RERANK` | Embedding model and optional reranking. |
+| `DIW_MAX_PAGES`, `DIW_MAX_UPLOAD_MB` | Default upload limits: 500 pages and 100 MB. |
+| `DIW_CURSOR_AI_ALWAYS_ON` | Workspace-wide Composer access; leave disabled for explicit per-document authorization. |
+
+For Composer, configure the dedicated no-repository agent, environment, credentials and review flags described in the example environment. Keep secrets on the server. Review inherited access and MCP configuration before enabling the adapter. A cloud coding agent is not a hardened enterprise inference boundary; only submit authorized content.
+
+### Streamlit alternative
+
+The legacy Streamlit interface is available as a fallback. Stop the FastAPI model-owning process before performing model-backed actions through Streamlit.
+
+```bash
+python -m streamlit run app/streamlit_app.py --server.address 127.0.0.1 --server.port 8501
+```
+
+## Example datasets
+
+The fictional business datasets are provided for reproducible evaluation, not as real customer transactions.
+
+| Use case | Files |
+| --- | --- |
+| Document analysis | [Services agreement](samples/services_agreement.pdf), [scanned notice](samples/scanned_notice.pdf), [Helios corpus](samples/corpus/) |
+| Invoice reconciliation | [Northstar invoice, purchase order and contract](samples/reconciliation/) |
+| Single-item RFQ | [Independent technical catalogue and enquiry examples](samples/rfq/) |
+| Multi-item RFQ | [Manufacturing catalogue](samples/rfq/independent-boq-catalogue.pdf) and [customer BOQ](samples/rfq/independent-multiline-boq.pdf) |
+
+For reconciliation, upload the three Northstar PDFs, select their respective roles under **Workflows → Invoice reconciliation**, and choose **Compare documents**. The fixture contains a unit-price discrepancy and a quantity discrepancy.
+
+For multi-item RFQ, upload the independent BOQ catalogue and the customer BOQ. Under **Workflows → RFQ Intelligence**, select **Multi-item RFQ / BOQ**, choose the indexed enquiry and catalogue, and run the local review. The examples exercise documented configurations, conflicting specifications and missing evidence.
+
+The corpus also includes the upstream [Docling technical report](https://arxiv.org/abs/2408.09869) for real-document parsing evaluation. It is distinct from the synthetic business fixtures.
+
+## Verification
+
+```bash
+pytest                         # default regression suite
+pytest -o addopts=""          # include model-backed parsing integration tests
 python scripts/eval_retrieval.py
-pytest                        # chunking, retrieval, citations, store
-pytest -m integration         # Docling on samples/services_agreement.pdf and the scan
-python scripts/eval_corpus.py     # Helios library, real embeddings, Groq
+python scripts/eval_retrieval_bge.py
+python scripts/eval_long.py
+
+cd frontend
+npm ci
+npm run check
+npm run build
 ```
 
-Sample files:
+The suite covers document parsing, table-aware chunking, retrieval, evidence binding, classification correction, numerical validation, API behaviour, provider recovery, RFQ line isolation and reconciliation. Some tests use deterministic fixtures or mock providers. Live-provider evaluation scripts require separately configured credentials and may consume usage.
 
-- `samples/services_agreement.pdf` is a 3-page agreement with a fee table.
-- `samples/scanned_notice.pdf` is image-only. OCR has to read it.
-- `samples/corpus/helios_parts_spec.pdf` is a sensor specification with a five-column parts table.
-- `samples/corpus/helios_invoice_scan.pdf` is an image-only invoice. OCR has to read the total.
-- `samples/corpus/helios_ops_runbook.pdf` is an operations runbook with a queue table.
-- `samples/corpus/helios_q3_report.pdf` is a quarterly site report.
-- `samples/corpus/docling_technical_report.pdf` is the Docling technical report, arXiv:2408.09869, kept as a real multi-page paper rather than another generated fixture.
+## Scope and limitations
 
-Regenerate the agreement with `python scripts/make_sample_pdf.py` and the Helios PDFs with `python scripts/make_corpus.py`. The paper is the upstream PDF.
+- PDF indexing and extraction are resource-dependent. Scans, complex layouts and malformed tables may need manual review; a page limit is not a throughput guarantee.
+- Multi-item RFQ is limited to ten items and four catalogues per review. Ambiguous prose may require explicit numbering or bullets. Exact configurations require supporting indexed table evidence.
+- Retrieval is bounded; missing evidence does not prove that a specification is absent from the entire document. Long summaries can omit details.
+- Structured extraction and citation validation reduce unsupported claims but cannot guarantee semantic accuracy. Review critical technical, financial and compliance conclusions against the source.
+- The invoice workflow compares indexed invoice, order and contract records; it does not approve payment or perform goods-receipt matching. RFQ does not query real inventory, certify manufacturability, calculate quotations or authorize sales.
+- The application is designed for a trusted localhost workspace. A multi-user deployment requires authentication and role-based access, tenant isolation, encrypted storage, audited provider boundaries, scalable indexing, worker queues and operational monitoring. No cloud deployment or ERP integration is included.
 
-## Example questions
+## Repository structure
 
-Ask these of `samples/services_agreement.pdf` after indexing.
-
-| Question | What a good answer cites |
-| --- | --- |
-| What is the monthly fee for document review? | The fee-schedule table, page 2, cell **450** (USD per packet). |
-| What late fee applies to overdue balances? | Section 4, page 2: **1.5% per month**, Net 15. |
-| Who are the parties to the agreement? | Section 1, page 1: **Northwind Analytics Ltd** and **Helios Clinics Group**. |
-
-`scripts/eval_retrieval.py` checks the retrieval half of that table without Groq. It chunks the same strings the PDF was built from and requires each expected phrase, page, and chunk type in the top 6 hits. It does not grade the model's prose. A citation-quality pass is: ask the three questions in the app, confirm each card's page and grid, and confirm a nonsense question returns "The document does not state this."
-
-On the Helios library, ask from **Library** mode:
-
-| Question | Document the citation should name |
-| --- | --- |
-| What is the machining tolerance of the HS-440-A sensor head? | `helios_parts_spec.pdf`, the parts table, **±0.05 mm**. |
-| What is the total due on invoice INV-2026-1844? | `helios_invoice_scan.pdf`, **6391.87**. |
-| What is the resolution target for the priority support queue? | `helios_ops_runbook.pdf`, **4 hours**. |
-| Which clinic site had a no-show rate above 10 percent in Q3 2026? | `helios_q3_report.pdf`, **Denver**, **11.4%**. |
-| Which invoice number bills Helios for the HS-440-A sensor head, and who issued it? | The invoice, **INV-2026-1844**, **Northwind**, not the specification. |
-| What license is Docling released under, and which model does it use for table structure? | The technical report, **MIT**, **TableFormer**. |
-
-For extract mode, use the "Key fields" preset. The fee table under the answer should show three rows, and field quotes should be marked verified.
-
-## Model id
-
-`GROQ_MODEL` defaults to `llama-3.3-70b-versatile`, which Groq still serves on enterprise accounts. Developer accounts have received a decommissioned-model error for that id since 16 August 2026. The client then tries `GROQ_MODEL_FALLBACKS`: `qwen/qwen3.8-27b`, then `openai/gpt-oss-120b`. The answer caption shows which id actually ran. Set `GROQ_MODEL` to the fallback directly if you want to skip the failed first call.
-
-## Production controls in this repo
-
-- Groq calls time out (`DIW_GROQ_TIMEOUT`, default 60s), do not use the SDK's hidden retries, and retry only rate limits and 5xx. A 401 becomes "Groq rejected the API key" with the key redacted.
-- Prompts and error strings are scrubbed for `gsk_…`, bearer tokens, and the configured key before they leave the process.
-- Questions and extract instructions are capped at 4000 characters. Uploads are capped at 30 MB and 30 pages.
-- Index writes are atomic. Document ids are hex only, so a path cannot escape `data/index`.
-- An answer with no citation is rewritten once against the same retrieved chunks.
-- Set `DIW_APP_PASSWORD` before binding the app to anything other than localhost. The check uses `hmac.compare_digest`.
-- `scripts/eval_live.py` asks the three sample questions on Groq and checks that the cited chunk contains the fact.
-
-Still outside this process, and required before a real multi-user deployment: a worker queue for Docling, object storage, a tenant-scoped vector database, and per-tenant token quotas. Nothing here is deployed to a cloud account. The page highlight, the library search, and the checked questions are already here.
-
-## Layout
-
-```
-app/streamlit_app.py      UI
-src/diw/                  library, including api.py and workflows.py
-samples/                  agreement, scan, and samples/corpus
-scripts/make_sample_pdf.py
-scripts/make_corpus.py
-scripts/eval_retrieval.py
-scripts/eval_live.py
-scripts/eval_corpus.py
-Dockerfile                local API image, not published
-tests/                    unit tests, plus an integration marker for Docling
+```text
+frontend/    Next.js workspace and server-side API proxy
+src/diw/     Document processing, retrieval, inference, storage and workflows
+app/         Streamlit alternative
+samples/     Reproducible example documents and regression fixtures
+scripts/     Fixture generation and evaluation utilities
+tests/       Automated regression and integration tests
+Dockerfile   Local backend container definition
 ```

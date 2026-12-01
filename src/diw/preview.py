@@ -7,8 +7,13 @@ are fractions of width and height. That stays valid whatever zoom we render at.
 from __future__ import annotations
 
 from pathlib import Path
+from threading import RLock
 
 from PIL import Image, ImageDraw
+
+
+# PDFium uses process-wide native state. Coordinate viewer and parser calls.
+PDFIUM_LOCK = RLock()
 
 
 def normalise_bbox(bbox, page: int, page_width: float, page_height: float) -> dict | None:
@@ -50,14 +55,22 @@ def render_page(pdf_path: Path, page_number: int, boxes: list[dict] | None = Non
 
     import pypdfium2 as pdfium
 
-    pdf = pdfium.PdfDocument(str(pdf_path))
-    try:
-        if page_number < 1 or page_number > len(pdf):
-            raise ValueError(f"Page {page_number} is outside this PDF.")
-        page = pdf[page_number - 1]
-        image = page.render(scale=scale).to_pil().convert("RGBA")
-    finally:
-        pdf.close()
+    with PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(str(pdf_path))
+        try:
+            if page_number < 1 or page_number > len(pdf):
+                raise ValueError(f"Page {page_number} is outside this PDF.")
+            page = pdf[page_number - 1]
+            try:
+                bitmap = page.render(scale=scale)
+                try:
+                    image = bitmap.to_pil().convert("RGBA")
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
+        finally:
+            pdf.close()
 
     overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
@@ -69,5 +82,5 @@ def render_page(pdf_path: Path, page_number: int, boxes: list[dict] | None = Non
         y0 = float(box["y0"]) * height
         x1 = float(box["x1"]) * width
         y1 = float(box["y1"]) * height
-        draw.rectangle([x0, y0, x1, y1], fill=(31, 75, 58, 56), outline=(31, 75, 58, 230), width=3)
+        draw.rectangle([x0, y0, x1, y1], fill=(245, 188, 61, 75), outline=(181, 120, 16, 156), width=2)
     return Image.alpha_composite(image, overlay).convert("RGB")

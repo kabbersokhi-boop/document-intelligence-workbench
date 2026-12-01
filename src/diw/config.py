@@ -42,6 +42,16 @@ class Settings:
     context_chars: int
     groq_timeout: float
     app_password: str
+    cursor_api_key: str = ""
+    cursor_api_base: str = "https://api.cursor.com"
+    cursor_agent_id: str = ""
+    cursor_environment_id: str = ""
+    cursor_model_id: str = "composer-2.5"
+    cursor_timeout: float = 120
+    cursor_max_runs: int = 5
+    cursor_mcp_reviewed: str = ""
+    cursor_inheritance_reviewed: bool = False
+    cursor_ai_always_on: bool = False
 
     @property
     def upload_dir(self) -> Path:
@@ -73,9 +83,19 @@ def load_settings() -> Settings:
         rerank_model=os.environ.get("DIW_RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2").strip(),
         data_dir=data_dir,
         ocr=_flag("DIW_OCR", True),
-        max_pages=int(os.environ.get("DIW_MAX_PAGES", "30")),
-        max_upload_mb=int(os.environ.get("DIW_MAX_UPLOAD_MB", "30")),
+        max_pages=int(os.environ.get("DIW_MAX_PAGES", "500")),
+        max_upload_mb=int(os.environ.get("DIW_MAX_UPLOAD_MB", "100")),
         context_chars=int(os.environ.get("DIW_CONTEXT_CHARS", "24000")),
         groq_timeout=float(os.environ.get("DIW_GROQ_TIMEOUT", "60")),
         app_password=os.environ.get("DIW_APP_PASSWORD", ""),
+        cursor_api_key=os.environ.get("CURSOR_API_KEY", "").strip(),
+        cursor_api_base=os.environ.get("CURSOR_API_BASE", "https://api.cursor.com").strip(),
+        cursor_agent_id=os.environ.get("DIW_CURSOR_AGENT_ID", "").strip(),
+        cursor_environment_id=os.environ.get("DIW_CURSOR_ENVIRONMENT_ID", "").strip(),
+        cursor_model_id=os.environ.get("DIW_CURSOR_MODEL_ID", "composer-2.5").strip(),
+        cursor_timeout=float(os.environ.get("DIW_CURSOR_TIMEOUT", "120")),
+        cursor_max_runs=int(os.environ.get("DIW_CURSOR_MAX_RUNS", "5")),
+        cursor_mcp_reviewed=os.environ.get("DIW_CURSOR_MCP_REVIEWED_VERSION", "").strip(),
+        cursor_inheritance_reviewed=_flag("DIW_CURSOR_INHERITANCE_REVIEWED", False),
+        cursor_ai_always_on=_flag("DIW_CURSOR_AI_ALWAYS_ON", False),
     )

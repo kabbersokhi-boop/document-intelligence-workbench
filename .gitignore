@@ -11,3 +11,6 @@ data/
 models/
 .streamlit/secrets.toml
 .DS_Store
+
+# Generated evaluation results
+samples/regression/last_run.json

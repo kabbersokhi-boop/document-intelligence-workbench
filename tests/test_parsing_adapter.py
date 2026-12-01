@@ -1,8 +1,10 @@
 """Adapter behaviour without Docling weights. A stand-in document is enough."""
 
+from pathlib import Path
+
 import pandas as pd
 
-from diw.parsing import blocks_from_document
+from diw.parsing import blocks_from_document, inspect_pdf_pages
 
 
 class _Prov:
@@ -66,3 +68,13 @@ def test_adapter_keeps_table_grid_and_skips_furniture():
     assert table.table_rows[1] == ["Document review", "packet", "450"]
     # The same table is also listed on document.tables and must not be duplicated.
     assert len(tables) == 1
+
+
+def test_maintenance_log_fast_path_defers_the_page_with_a_table():
+    fixture = Path(__file__).resolve().parents[1] / "samples" / "corpus" / "helios_maintenance_log.pdf"
+    fast, blank = inspect_pdf_pages(fixture, 100, fast=True)
+    assert not blank
+    assert set(fast) == set(range(1, 101)) - {40}
+    assert any("18.6 Nm" in block.text for block in fast[97])
+    assert any("No unscheduled parts" in block.text for block in fast[100])
+    assert all(box["page"] == 100 for block in fast[100] for box in block.boxes)

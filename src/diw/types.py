@@ -77,6 +77,19 @@ class DocumentRecord:
     chunks: list[Chunk]
     embed_model: str
     pages_failed: list[int] = field(default_factory=list)
+    pages_processed: int | None = None
+    pages_ocr: list[int] | None = None
+    page_status: dict[int, str] = field(default_factory=dict)
+    page_methods: dict[int, str] = field(default_factory=dict)
+
+    classifier_version: int = 1
+
+    @property
+    def truncated(self) -> bool:
+        if self.pages_processed is not None:
+            return self.pages_processed < self.page_count
+        return any("only the first" in warning.lower() and "were processed" in warning.lower()
+                   for warning in self.warnings)
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -98,6 +111,11 @@ class DocumentRecord:
             chunks=chunks,
             embed_model=data.get("embed_model", ""),
             pages_failed=[int(p) for p in data.get("pages_failed") or []],
+            pages_processed=data.get("pages_processed"),
+            pages_ocr=data.get("pages_ocr"),
+            page_status={int(page): status for page, status in (data.get("page_status") or {}).items()},
+            page_methods={int(page): method for page, method in (data.get("page_methods") or {}).items()},
+            classifier_version=data.get("classifier_version", 1),
         )
 
 
