@@ -12,12 +12,39 @@ INSTRUCTIONS: dict[str, str] = {
         "Extract the invoice number, the supplier, the bill-to party, the purchase order, "
         "the invoice date, payment terms, each line description with quantity and amount, tax, and total due."
     ),
+    "purchase_order": (
+        "Extract the purchase order number and date, buyer, supplier, each ordered item identifier and "
+        "description, quantity, unit of measure, agreed unit price and currency, and delivery requirements "
+        "including delivery location, date, and terms when stated. Keep quantities and prices tied to each item."
+    ),
     "contract": (
         "Extract the parties, effective date, term, each fee, payment terms, late fee, and termination notice."
     ),
     "technical": (
         "Extract part numbers, vendors, tolerances, unit costs, which parts are critical, "
         "operating limits, and the calibration interval and reference."
+    ),
+    "technical_catalogue": (
+        "Extract product families and identifiers, dimensions and units, materials, grades, finishes, "
+        "standards, and specification limitations. Label ranges and separately listed options. "
+        "Report a combination only when an explicit row or statement ties its attributes to the same product. "
+        "Record missing evidence and stated limits without certifying engineering suitability."
+    ),
+    "material_test_certificate": (
+        "Extract the certificate number, material grade, heat or batch number, chemical composition with units, "
+        "mechanical test results with units, test standards, and the issuer's reported compliance. "
+        "Tie each result to its heat or batch and distinguish limits from measured values. "
+        "Attribute any compliance statement to the issuer. Do not certify material compliance."
+    ),
+    "quality_inspection_report": (
+        "Extract the inspection date, item identifiers, measured values and units, tolerances, "
+        "reported results and nonconformities. Keep results and tolerances tied to the inspected item "
+        "and report its recorded disposition without independently certifying acceptability."
+    ),
+    "financial_report": (
+        "Extract the entity, reporting period, reporting basis, currency and scale, and the stated revenue, "
+        "profitability and cash flow measures. Distinguish quarterly and annual results, comparatives, "
+        "guidance, reported and adjusted measures, and qualifications in notes."
     ),
     "procedure": (
         "Extract each queue with its first-response and resolution targets, the escalation rule, "

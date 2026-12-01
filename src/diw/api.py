@@ -66,7 +66,7 @@ def create_app(workbench: Workbench | None = None) -> FastAPI:
                 {
                     "doc_id": record.doc_id,
                     "filename": record.filename,
-                    "classification": record.classification,
+                    **bench.classification(record.doc_id),
                     "page_count": record.page_count,
                     "chunks": len(record.chunks),
                     "sha256": record.sha256,
@@ -97,7 +97,7 @@ def create_app(workbench: Workbench | None = None) -> FastAPI:
         return {
             "doc_id": record.doc_id,
             "filename": record.filename,
-            "classification": record.classification,
+            **bench.classification(record.doc_id),
             "chunks": len(record.chunks),
             "page_count": record.page_count,
             "truncated": record.truncated,

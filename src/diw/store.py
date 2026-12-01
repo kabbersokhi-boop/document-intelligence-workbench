@@ -15,6 +15,7 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 
+from diw.classify import CLASSIFIER_VERSION, DOCUMENT_TYPES, classify_chunks
 from diw.evidence import identifiers
 from diw.retrieval import HybridRetriever, build_bm25
 from diw.types import DocumentRecord, Hit
@@ -27,6 +28,9 @@ _MODEL_OWNER_LOCK = Lock()
 class DocumentIndex:
     def __init__(self, record: DocumentRecord, embeddings: np.ndarray) -> None:
         self.record = record
+        self.detected_type, self.detection_reason = record.classification, record.classification_reason
+        if record.classifier_version < CLASSIFIER_VERSION and record.chunks:
+            self.detected_type, self.detection_reason = classify_chunks(record.chunks)
         self.embeddings = np.asarray(embeddings, dtype=np.float32)
         if self.embeddings.ndim != 2 or self.embeddings.shape[0] != len(record.chunks):
             raise ValueError(
@@ -102,6 +106,35 @@ class Workspace:
         target = folder / name
         os.replace(temporary, target)
         return target
+
+    def classification_override(self, record: DocumentRecord) -> str | None:
+        path = self.path_for(record.doc_id) / "classification.json"
+        try:
+            stored = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        if stored["sha256"] == record.sha256 and stored["classification"] in DOCUMENT_TYPES:
+            return stored["classification"]
+        return None
+
+    def set_classification_override(self, record: DocumentRecord, classification: str | None) -> None:
+        if classification is not None and classification not in DOCUMENT_TYPES:
+            raise ValueError("Unknown document type.")
+        with self._lock("index"):
+            folder = self.path_for(record.doc_id)
+            if not (folder / "document.json").is_file():
+                raise KeyError(record.doc_id)
+            path = folder / "classification.json"
+            if classification is None:
+                path.unlink(missing_ok=True)
+            else:
+                temporary = path.with_suffix(".tmp")
+                try:
+                    temporary.write_text(json.dumps({"sha256": record.sha256, "classification": classification}),
+                                         encoding="utf-8")
+                    os.replace(temporary, path)
+                finally:
+                    temporary.unlink(missing_ok=True)
 
     def cloud_access_lock(self):
         return self._lock("cloud-access")

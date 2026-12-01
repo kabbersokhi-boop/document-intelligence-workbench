@@ -17,6 +17,7 @@ from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
+from diw.classify import DOCUMENT_TYPES
 from diw.cursor_composer import _read_ledger
 from diw.generation import GenerationError, tables_from_chunks
 from diw.parsing import DocumentParseError, IngestionCancelled
@@ -41,6 +42,10 @@ class SearchIn(BaseModel):
 class ExtractIn(BaseModel):
     instruction: str = Field(max_length=4000)
     mode: str = Field(default="fields", pattern=r"^(fields|summary)$")
+
+
+class ClassificationIn(BaseModel):
+    classification: str | None
 
 
 class ReconcileIn(BaseModel):
@@ -244,9 +249,19 @@ def presentation_router(bench: Workbench) -> APIRouter:
         for table in tables:
             table["citation"] = asdict(Citation.from_chunk(chunks[table["citation_id"]],
                                                            doc_id=doc_id, filename=record.filename))
-        return dict(classification_reason=record.classification_reason, created_at=record.created_at,
+        classification = bench.classification(doc_id)
+        return dict(**classification, doc_id=doc_id, document_types=DOCUMENT_TYPES, created_at=record.created_at,
                     warnings=record.warnings, page_status=record.page_status, page_methods=record.page_methods,
-                    instruction=instruction_for(record.classification), tables=tables)
+                    instruction=instruction_for(classification["classification"]), tables=tables)
+
+    @router.put("/documents/{doc_id}/classification")
+    def classify(doc_id: str, body: ClassificationIn):
+        try:
+            return bench.set_classification(doc_id, body.classification)
+        except KeyError as exc:
+            raise HTTPException(404, "Unknown document.") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @router.delete("/documents/{doc_id}", status_code=204)
     def remove(doc_id: str):

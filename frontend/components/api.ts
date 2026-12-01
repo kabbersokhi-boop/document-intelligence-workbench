@@ -9,14 +9,20 @@ export type Citation = {
 export type Field = {
   name: string; value: string; quote?: string; citation_ids?: string[];
   support_status?: string; support_reason?: string; reason?: string;
+  support_kind?: 'direct' | 'calculated';
+  calculation?: { operation: string; operands: { name: string; value: string; quote: string; citation_id: string }[] };
 };
-export type Document = {
-  doc_id: string; filename: string; classification: string; page_count: number; chunks: number;
+export type Classification = {
+  classification: string; classification_override: string | null; detected_classification: string;
+  classification_reason: string; indexed_classification: string; indexed_classification_reason: string;
+};
+export type Document = Classification & {
+  doc_id: string; filename: string; page_count: number; chunks: number;
   sha256: string; ai_analysis_enabled: boolean; truncated: boolean; page_outcomes: Record<string, number>;
 };
 export type Grid = { citation_id: string; page: number; section: string; columns: string[]; rows: string[][]; citation: Citation };
-export type Details = {
-  classification_reason: string; created_at: string; warnings: string[]; page_status: Record<string, string>;
+export type Details = Classification & {
+  doc_id: string; document_types: Record<string, string>; created_at: string; warnings: string[]; page_status: Record<string, string>;
   page_methods: Record<string, string>; instruction: string; tables: Grid[];
 };
 export type Receipt = { run_id?: string; configured_model?: string; reported_model?: string; latency_ms?: number; duration_ms?: number };
@@ -24,7 +30,7 @@ export type Answer = { text: string; citations: Citation[]; warnings?: string[];
 export type Saved = Answer & { id: string; question: string; document: string; created_at: string; fields: Field[] };
 export type RecordResult = {
   summary: string; citations: Citation[]; fields: Field[]; warnings?: string[]; receipt?: Receipt;
-  decision?: string; accepted_fields?: Field[]; rejected_fields?: Field[];
+  classification?: string; decision?: string; accepted_fields?: Field[]; rejected_fields?: Field[];
 };
 export type Options = { provider: string; max_pages: number; max_upload_mb: number; allowance: number; used: number; authorization_required: boolean };
 export type Job = { id: string; filename: string; state: 'processing' | 'complete' | 'cancelled' | 'failed'; message: string; doc_id: string | null };
@@ -86,3 +92,6 @@ export function csv(rows: (string | number | null | undefined)[][]) {
 export const message = (error: unknown) => error instanceof Error ? error.message : 'The request could not be completed.';
 export const documentName = (name: string) => name.replace(/\.pdf$/i, '').replaceAll('_', ' ');
 export const titleCase = (text: string) => text.replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase());
+
+export const classificationLabel = (type: string, choices?: Record<string, string>) =>
+  choices?.[type] ?? (type === 'technical' ? 'Technical specification' : type === 'contract' ? 'Contract or agreement' : titleCase(type));

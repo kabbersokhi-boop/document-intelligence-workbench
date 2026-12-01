@@ -155,3 +155,52 @@ def test_upload_job_reports_progress_and_cancels_before_publication(tmp_path):
     assert state == "cancelled"
     assert client.get("/documents").json() == []
     assert list(bench.settings.upload_dir.iterdir()) == []
+
+
+def test_classification_override_survives_restart_and_selects_checklist_without_reindex(tmp_path):
+    settings = replace(_settings(tmp_path), llm_provider="cursor_composer")
+
+    class ChecklistComposer(FixtureComposer):
+        def complete(self, messages, **_):
+            self.prompt = messages[-1]["content"]
+            return '{"summary":"", "fields":[]}'
+
+    llm = ChecklistComposer()
+
+    def new_bench():
+        return Workbench(settings, parser=FixtureParser(), embedder=HashEmbedder(), llm=llm)
+
+    bench = new_bench()
+    pdf = _pdf(tmp_path, "pressure.pdf")
+    record = bench.ingest(pdf, pdf.name)
+    doc = f"/documents/{record.doc_id}"
+    app = TestClient(create_app(bench))
+    folder = bench.workspace.path_for(record.doc_id)
+    manifest = folder / "document.json"
+    contents = json.loads(manifest.read_text())
+    # Simulate a v1 manifest whose first pass was misleading. Classification
+    # reads saved chunks and preserves the original v1 label for provenance.
+    contents.pop("classifier_version")
+    contents["classification"] = "invoice"
+    manifest.write_text(json.dumps(contents))
+    manifest_bytes = manifest.read_bytes()
+    vectors = {file.name: file.stat().st_mtime_ns for file in folder.glob("embeddings*.npy")}
+    assert app.put(f"{doc}/classification", json={"classification": "unknown"}).status_code == 422
+    assert app.put(f"{doc}/classification", json={"classification": "material_test_certificate"}).status_code == 200
+    restarted = TestClient(create_app(new_bench()))
+    details = restarted.get(f"{doc}/details").json()
+    assert details["classification"] == "material_test_certificate"
+    assert details["indexed_classification"] == "invoice" and details["detected_classification"] == "other"
+    assert "chemical composition" in details["instruction"]
+    assert not restarted.get("/documents").json()[0]["ai_analysis_enabled"]
+    assert restarted.post(f"{doc}/workflow").status_code == 403
+    assert not hasattr(llm, "prompt")
+    assert restarted.put(f"{doc}/cloud-approval", json={
+        "sha256": record.sha256, "approved": True, "authorized_to_share": True,
+    }).status_code == 200
+    result = restarted.post(f"{doc}/workflow")
+    assert result.status_code == 200 and result.json()["classification"] == "material_test_certificate"
+    assert "chemical composition" in llm.prompt
+    assert restarted.put(f"{doc}/classification", json={"classification": None}).json()["classification"] == "other"
+    assert manifest.read_bytes() == manifest_bytes
+    assert vectors == {file.name: file.stat().st_mtime_ns for file in folder.glob("embeddings*.npy")}

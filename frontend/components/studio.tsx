@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { ArrowRight, ArrowUpRight, CircleCheck, CircleX, Download, ListChecks, Table2, TriangleAlert } from 'lucide-react';
-import { api, Answer, Citation, csv, Details, Document, download, Field, Grid, message, OpenSource, post, RecordResult, Saved, titleCase } from './api';
+import { api, classificationLabel, Answer, Citation, csv, Details, Document, download, Field, Grid, message, OpenSource, post, RecordResult, Saved, titleCase } from './api';
 import { AnswerText, SourceLinks } from './evidence';
 
 export function DocumentSelect({ value, documents, onSelect, label = 'Document' }: { value: string; documents: Document[]; onSelect: (id: string) => void; label?: string }) {
@@ -13,7 +13,9 @@ export function FieldsTable({ fields, map, onSource }: { fields: Field[]; map: C
   if (!fields.length) return <p className="empty-note">No fields in this group.</p>;
   return <div className="table-wrap"><table className="data-table"><thead><tr><th>Field</th><th>Value</th><th>Validation</th><th>Evidence</th></tr></thead><tbody>{fields.map((field, index) => {
     const sources = map.filter(cite => field.citation_ids?.includes(cite.cite_id) || field.citation_ids?.includes(cite.chunk_id));
-    return <tr key={index}><td><strong>{titleCase(field.name)}</strong></td><td>{String(field.value ?? '')}</td><td><span className={`badge ${field.support_status === 'supported' ? 'positive' : 'review'}`}>{field.support_status === 'supported' ? 'Supported' : 'Review'}</span>{(field.reason || field.support_reason) && <small className="field-reason">{field.reason || field.support_reason}</small>}</td><td>{field.quote && <small className="field-quote">{field.quote}</small>}{sources.map(cite => <button key={cite.cite_id} className="source-pill" onClick={() => onSource(cite)}>Page {cite.page_start} <ArrowUpRight size={13}/></button>)}</td></tr>;
+    return <tr key={index}><td><strong>{titleCase(field.name)}</strong></td><td>{String(field.value ?? '')}</td><td><span className={`badge ${field.support_status === 'supported' ? 'positive' : 'review'}`}>{field.support_status === 'supported' ? (field.support_kind === 'calculated' ? 'Calculated' : 'Supported') : 'Review'}</span>{(field.reason || field.support_reason) && <small className="field-reason">{field.reason || field.support_reason}</small>}</td><td>{field.quote && <small className="field-quote">{field.quote}</small>}{field.calculation?.operands.map((operand, position) => (
+      <small className="field-quote" key={position}>{titleCase(operand.name)} ({operand.value}) · {operand.quote}</small>
+    ))}{sources.map(cite => <button key={cite.cite_id} className="source-pill" onClick={() => onSource(cite)}>Page {cite.page_start} <ArrowUpRight size={13}/></button>)}</td></tr>;
   })}</tbody></table></div>;
 }
 
@@ -114,11 +116,11 @@ export function Workflows({ documents, selected, details, onSelect, onSource, on
       <div className="control-card">
         <DocumentSelect value={id ?? ''} documents={documents} onSelect={value => {onSelect(value); setProblem('');}}/>
         {details?.instruction && <p className="checklist-instruction">{details.instruction}</p>}
-        <div className="control-footer"><small>{selected ? `${titleCase(selected.classification)} checklist` : 'Choose a document to see its checklist.'}{selected && !selected.ai_analysis_enabled ? ' · AI access required to run' : ''}</small><button className="button primary" onClick={run} disabled={busy || !selected?.ai_analysis_enabled}>{busy ? 'Checking…' : 'Run checklist'} <ArrowRight size={16}/></button></div>
+        <div className="control-footer"><small>{selected ? `${classificationLabel(selected.classification, details?.document_types)} checklist` : 'Choose a document to see its checklist.'}{selected && !selected.ai_analysis_enabled ? ' · AI access required to run' : ''}</small><button className="button primary" onClick={run} disabled={busy || !selected?.ai_analysis_enabled}>{busy ? 'Checking…' : 'Run checklist'} <ArrowRight size={16}/></button></div>
       </div>
       {problem && <p className="notice error" role="alert">{problem}</p>}
       {shown ? <>
-        <div className={`workflow-verdict ${shown.decision ?? 'review'}`}><StatusIcon size={21}/><div><strong>{titleCase(shown.decision ?? 'review')}</strong><small>Saved checklist · {selected?.filename}</small></div><Exports title="document-checklist" payload={shown} fields={shown.fields}/></div>
+        <div className={`workflow-verdict ${shown.decision ?? 'review'}`}><StatusIcon size={21}/><div><strong>{titleCase(shown.decision ?? 'review')}</strong><small>Saved checklist{shown.classification ? ` · ${classificationLabel(shown.classification, details?.document_types)}` : ''} · {selected?.filename}</small></div><Exports title="document-checklist" payload={shown} fields={shown.fields}/></div>
         <div className="record-summary"><AnswerText text={shown.summary} citations={shown.citations} onSource={onSource}/><SourceLinks citations={shown.citations} onSource={onSource}/></div>
         <div className="section-heading"><h2>Fields requiring review</h2></div><FieldsTable fields={shown.rejected_fields ?? []} map={shown.citations} onSource={onSource}/>
         <div className="section-heading section-space"><h2>Accepted fields</h2></div><FieldsTable fields={shown.accepted_fields ?? []} map={shown.citations} onSource={onSource}/>

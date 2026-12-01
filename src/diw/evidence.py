@@ -226,3 +226,61 @@ def relationship_evidence(records: list[DocumentRecord], question: str, *, limit
         if len(pairs) >= limit:
             break
     return pairs
+
+
+_TECHNICAL_TERMS = (
+    (r"\b(?:loads?|capacities|capacity|strength|pull[- ]?out|tension|shear|yield|torque|tensile)\b",
+     r"\b(?:loads?|capacities|capacity|strength|pull[- ]?out|tension|shear|yield|torque|tensile|kn|mpa)\b"),
+    (r"\b(?:size|sizes|dimensions?|range|threads?|lengths?|diameter|width|tolerances?)\b",
+     r"\b(?:size|sizes|dimensions?|range|threads?|lengths?|diameter|dia|width|tolerances?|fastened thickness)\b"),
+    (r"\b(?:installation|install|embedment|substrate|holes?|drill(?:ing)?|cur(?:e|ing)|concrete)\b",
+     r"\b(?:installation|embedment|substrate|holes?|drill(?:ing)?|cur(?:e|ing)|bond|concrete|set time)\b"),
+    (r"\b(?:grades?|property class|materials?|finish(?:es)?|coatings?|galvaniz\w*|hdg|stainless)\b",
+     r"\b(?:grades?|property class|materials?|finish(?:es)?|coatings?|galvani[sz]\w*|hdg|stainless|passivat\w*)\b"),
+    (r"\b(?:standards?|certifi\w*|approv\w*|compliance|test report)\b",
+     r"\b(?:standards?|certifi\w*|approv\w*|compliance|test report|en 10204|iso|astm|eta)\b"),
+)
+_TECHNICAL_CUES = tuple((re.compile(request, re.I), re.compile(evidence, re.I))
+                        for request, evidence in _TECHNICAL_TERMS)
+
+
+def supplement_technical_evidence(
+    records: list[DocumentRecord], question: str, existing: list[Hit], *, limit: int = 2,
+) -> list[Hit]:
+    """Retrieve at most two extra indexed technical passages, without remote calls."""
+    targets = [pattern for requested, pattern in _TECHNICAL_CUES if requested.search(question)]
+    if not targets:
+        return []
+    codes = identifiers(question) | set(re.findall(r"\bm\d{1,3}\b", question.casefold()))
+    terms = query_terms(question)
+    used = {(hit.doc_id, hit.chunk.chunk_id) for hit in existing}
+
+    def candidates():
+        for record in records:
+            for chunk in record.chunks:
+                if (record.doc_id, chunk.chunk_id) in used:
+                    continue
+                context = chunk.section_label
+                rows = chunk.table_rows or []
+                headings = " ".join(chunk.table_columns or [])
+                # Score rows separately so a product code in one row cannot
+                # promote unrelated values from a sibling row.
+                for body, row in (((" ".join(row), row) for row in rows) if rows else [(chunk.text, None)]):
+                    matched = sum(bool(pattern.search(f"{headings} {body}")) for pattern in targets)
+                    if not matched:
+                        continue
+                    subject = f"{context} {body}"
+                    row_codes = identifiers(subject) | set(re.findall(r"\bm\d{1,3}\b", subject.casefold())) if codes else set()
+                    overlap = len(terms & query_terms(f"{context} {headings} {body}"))
+                    score = (len(codes & row_codes), matched, overlap, int(row is not None))
+                    yield score, record, chunk, row
+
+    best = {}
+    for score, record, chunk, row in candidates():
+        key = (record.doc_id, chunk.chunk_id)
+        if key not in best or score > best[key][0]:
+            best[key] = (score, record, chunk, row)
+    ranked = nsmallest(limit, best.values(), key=lambda item: tuple(-value for value in item[0]))
+    return [Hit(row_excerpt(chunk, [row]) if row else chunk, 0.0, None, None,
+                doc_id=record.doc_id, filename=record.filename)
+            for _, record, chunk, row in ranked]

@@ -2,7 +2,7 @@
 
 import { useRef, useState } from 'react';
 import { ArrowUpRight, CloudUpload, FileText, FolderOpen, Search, ShieldCheck, Trash2 } from 'lucide-react';
-import { api, Citation, Details, Document, Job, message, OpenSource, Options, post, titleCase } from './api';
+import { api, Citation, classificationLabel, Details, Document, Job, message, OpenSource, Options, post } from './api';
 
 export function Library({ documents, selected, details, options, job, percent, onSelect, onUpload, onCancel, onChange, onSource }: {
   documents: Document[]; selected?: Document; details?: Details; options?: Options; job?: Job;
@@ -59,15 +59,19 @@ export function Library({ documents, selected, details, options, job, percent, o
         <table className="data-table"><thead><tr><th>Name</th><th>Class</th><th>Pages</th><th>Analysis</th><th><span className="sr-only">Select</span></th></tr></thead><tbody>
           {results.map(doc => <tr key={doc.doc_id} className={selected?.doc_id === doc.doc_id ? 'selected-row' : ''}>
             <td><button className="document-button" onClick={() => {onSelect(doc); setSearch(''); setHits(undefined); setProblem(''); setAuthorized(false); setConfirmDelete(false);}}><FileText size={17}/><span>{doc.filename}</span></button></td>
-            <td>{titleCase(doc.classification)}</td><td>{doc.page_count}</td><td><span className={`badge ${doc.ai_analysis_enabled ? 'positive' : 'neutral'}`}>{doc.ai_analysis_enabled ? 'Enabled' : 'Local only'}</span></td><td><button className="icon-button" title="Open PDF" aria-label={`Open ${doc.filename}`} onClick={() => onSource({doc_id: doc.doc_id, filename: doc.filename, page_start: 1, page_end: doc.page_count, cite_id: '', chunk_id: '', excerpt: '', section: '', kind: ''})}><ArrowUpRight size={17}/></button></td>
+            <td>{classificationLabel(doc.classification, details?.document_types)}</td><td>{doc.page_count}</td><td><span className={`badge ${doc.ai_analysis_enabled ? 'positive' : 'neutral'}`}>{doc.ai_analysis_enabled ? 'Enabled' : 'Local only'}</span></td><td><button className="icon-button" title="Open PDF" aria-label={`Open ${doc.filename}`} onClick={() => onSource({doc_id: doc.doc_id, filename: doc.filename, page_start: 1, page_end: doc.page_count, cite_id: '', chunk_id: '', excerpt: '', section: '', kind: ''})}><ArrowUpRight size={17}/></button></td>
           </tr>)}
         </tbody></table>
         {!results.length && <div className="empty-note"><FolderOpen size={20}/> {documents.length ? 'No documents match this filter.' : 'Upload your first document to get started.'}</div>}
       </div>
     </section>
     {selected && <section className="section-space">
-      <div className="section-heading"><div><h2>{selected.filename}</h2><small>{details?.classification_reason ?? titleCase(selected.classification)}</small></div><button className="icon-button" aria-label="Remove document" title="Remove document" onClick={() => setConfirmDelete(!confirmDelete)}><Trash2 size={18}/></button></div>
+      <div className="section-heading"><div><h2>{selected.filename}</h2><small>{classificationLabel(selected.classification, details?.document_types)}</small></div><button className="icon-button" aria-label="Remove document" title="Remove document" onClick={() => setConfirmDelete(!confirmDelete)}><Trash2 size={18}/></button></div>
       {confirmDelete && <div className="notice error action-notice">Remove this PDF and its local index? Saved answer quotations remain in history.<button className="button small danger" onClick={remove}>Remove PDF</button><button className="button small secondary" onClick={() => setConfirmDelete(false)}>Keep PDF</button></div>}
+      {details?.doc_id === selected.doc_id && <ClassificationEditor
+        key={selected.doc_id + ':' + (details.classification_override ?? '')}
+        details={details} onChange={onChange}
+      />}
       <p className="coverage">{['readable','blank','failed','unprocessed'].map(key => `${selected.page_outcomes[key] ?? 0} ${key}`).join(' · ')}</p>
       {selected.truncated && <p className="notice">This index covers only part of the original PDF.</p>}
       {options?.authorization_required && <div className="authorization">
@@ -80,5 +84,42 @@ export function Library({ documents, selected, details, options, job, percent, o
       {problem && <p className="notice error" role="alert">{problem}</p>}
       {hits && (hits.length ? <div className="local-results">{hits.map(hit => <button key={`${hit.chunk_id}-${hit.page_start}`} onClick={() => onSource(hit)}><span><small>{hit.section}</small><strong>Page {hit.page_start}</strong></span><span>{hit.excerpt}</span><ArrowUpRight size={15}/></button>)}</div> : <p className="empty-note">No matching passages.</p>)}
     </section>}
+  </div>;
+}
+
+function ClassificationEditor({ details, onChange }: { details: Details; onChange: () => void }) {
+  const [type, setType] = useState(details.classification_override ?? '');
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState('');
+
+  async function save(event: React.FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setProblem('');
+    try {
+      await api(`/documents/${details.doc_id}/classification`, post({ classification: type || null }, 'PUT'));
+      onChange();
+    } catch (error) { setProblem(message(error)); }
+    finally { setBusy(false); }
+  }
+
+  return <div className="control-card">
+    <form className="inline-form" onSubmit={save}>
+      <div className="label-stack">
+        <label htmlFor="document-classification">Document type</label>
+        <select id="document-classification" value={type} onChange={event => setType(event.target.value)} disabled={busy}>
+          <option value="">Automatic · {classificationLabel(details.detected_classification, details.document_types)}</option>
+          {Object.entries(details.document_types).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      </div>
+      <button className="button secondary" disabled={busy || type === (details.classification_override ?? '')}>
+        {busy ? 'Saving…' : 'Save type'}
+      </button>
+    </form>
+    <small>Automatic detection · {details.classification_reason}</small>
+    {details.indexed_classification !== details.detected_classification && <p className="coverage">
+      Originally indexed as {classificationLabel(details.indexed_classification, details.document_types)}.
+    </p>}
+    {problem && <p className="notice error" role="alert">{problem}</p>}
   </div>;
 }

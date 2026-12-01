@@ -82,6 +82,8 @@ class DocumentRecord:
     page_status: dict[int, str] = field(default_factory=dict)
     page_methods: dict[int, str] = field(default_factory=dict)
 
+    classifier_version: int = 1
+
     @property
     def truncated(self) -> bool:
         if self.pages_processed is not None:
@@ -113,6 +115,7 @@ class DocumentRecord:
             pages_ocr=data.get("pages_ocr"),
             page_status={int(page): status for page, status in (data.get("page_status") or {}).items()},
             page_methods={int(page): method for page, method in (data.get("page_methods") or {}).items()},
+            classifier_version=data.get("classifier_version", 1),
         )
 
 

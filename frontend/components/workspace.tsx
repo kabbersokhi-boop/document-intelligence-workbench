@@ -70,6 +70,7 @@ export default function Workspace() {
   const selected = documents.find(doc => doc.doc_id === selectedId)
     ?? documents.find(doc => doc.classification === 'invoice') ?? documents[0];
   const selectedDocumentId = selected?.doc_id;
+  const classificationOverride = selected?.classification_override;
 
   useEffect(() => {
     if (!selectedDocumentId || view === 'analyst' || view === 'settings') return;
@@ -78,7 +79,7 @@ export default function Workspace() {
     api<Details>(`/documents/${selectedDocumentId}/details`, {signal: controller.signal})
       .then(setDetails).catch(error => { if (!controller.signal.aborted) setServerError(message(error)); });
     return () => controller.abort();
-  }, [selectedDocumentId, view]);
+  }, [selectedDocumentId, classificationOverride, view]);
 
   useEffect(() => {
     if (!jobId) return;

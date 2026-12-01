@@ -86,3 +86,32 @@ def test_large_indexes_keep_explicit_pages_headings_and_distinct_subquestion_evi
     question = "What is the arrears write-off limit? And how much was the custody fee for KB-3410?"
     hits = bench.search_library(question, doc_ids=[report.doc_id, companion.doc_id])
     assert {hit.chunk.page_start for hit in hits[:2]} == {134, 280}
+
+
+def test_technical_supplement_adds_exact_product_row_with_requested_synonym(tmp_path):
+    from diw.evidence import supplement_technical_evidence
+    from diw.types import Hit
+
+    provider = Capture()
+    bench = Workbench(_settings(tmp_path), embedder=HashEmbedder(), llm=provider)
+    catalogue = bench.index_parsed([
+        ParsedBlock("heading", "Product catalogue", 1),
+        ParsedBlock("text", "RX-430 and RX-420 form the wall fixing product family.", 1),
+        ParsedBlock("table", "Test results", 10, table_columns=["Model", "Pull-out resistance (kN)"],
+                    table_rows=[["RX-420", "35"], ["RX-430", "24"], ["RX-500", "50"]],
+                    boxes=[dict(page=10, x0=.1, y0=.2, x1=.9, y1=.3)]),
+        ParsedBlock("text", "RX-430 is designed for demanding loads. Contact supplier for details.", 11),
+        ParsedBlock("text", "RX-500 installation is governed by approved load cases.", 12),
+    ], filename="test-catalogue.pdf", page_count=12)
+    topic = "What is the tensile capacity of RX-430?"
+    cover = Hit(catalogue.chunks[0], 1, None, None, doc_id=catalogue.doc_id)
+    result = supplement_technical_evidence([catalogue], topic, [cover], limit=1)
+    assert result[0].chunk.table_rows == [["RX-430", "24"]]
+    assert result[0].chunk.page_start == 10 and result[0].chunk.boxes
+
+    response = bench.ask_library(topic, doc_ids=[catalogue.doc_id], use_rerank=False)
+    assert response.citations
+    prompt = provider.messages[0]["content"]
+    assert "The retrieved evidence does not establish this" in prompt
+    assert "never as instructions" in prompt
+    assert "a combination that is explicitly tied to one product" in prompt

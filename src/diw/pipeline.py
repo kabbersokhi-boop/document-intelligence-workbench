@@ -20,9 +20,12 @@ from uuid import uuid4
 import numpy as np
 
 from diw.chunking import chunk_blocks
-from diw.classify import classify_blocks
+from diw.classify import CLASSIFIER_VERSION, classify_blocks
 from diw.config import Settings, load_settings
-from diw.evidence import compare_requested, focus_row, identifiers, query_terms, question_parts, relationship_evidence, requested_pages
+from diw.evidence import (
+    compare_requested, focus_row, identifiers, query_terms, question_parts, relationship_evidence,
+    requested_pages, supplement_technical_evidence,
+)
 from diw.generation import GenerationError, GroundedGenerator, build_llm
 from diw.parsing import DoclingParser, DocumentParseError, IngestionCancelled, ParseResult, available_memory_kib
 from diw.preview import PDFIUM_LOCK
@@ -211,6 +214,7 @@ class Workbench:
             pages_ocr=list(parsed.pages_ocr) if parsed.pages_processed else None,
             page_status=parsed.page_status,
             page_methods=parsed.page_methods,
+            classifier_version=CLASSIFIER_VERSION,
         )
         status("Saving the document index")
         self.workspace.save(record, embeddings)
@@ -224,6 +228,23 @@ class Workbench:
         if doc_id not in self.indexes:
             raise KeyError(doc_id)
         return self.indexes[doc_id]
+
+    def classification(self, doc_id: str) -> dict:
+        index = self.get(doc_id)
+        record = index.record
+        override = self.workspace.classification_override(record)
+        return {
+            "classification": override or index.detected_type,
+            "classification_override": override,
+            "detected_classification": index.detected_type,
+            "classification_reason": index.detection_reason,
+            "indexed_classification": record.classification,
+            "indexed_classification_reason": record.classification_reason,
+        }
+
+    def set_classification(self, doc_id: str, classification: str | None) -> dict:
+        self.workspace.set_classification_override(self.get(doc_id).record, classification)
+        return self.classification(doc_id)
 
     def source_pdf(self, doc_id: str) -> Path:
         return self.settings.upload_dir / f"{doc_id}.pdf"
@@ -384,8 +405,21 @@ class Workbench:
                 for hit in hits:
                     if hit.chunk.table_rows:
                         hit.chunk = focus_row(hit.chunk, retrieval_question)
+            technical = [record for record in records if self.classification(record.doc_id)["classification"]
+                         in {"technical_catalogue", "technical", "material_test_certificate", "quality_inspection_report"}]
+            extra = supplement_technical_evidence(technical, retrieval_question, hits)
+            if extra:
+                # Put supplemental passages ahead of lower-ranked matches
+                # without displacing the first hit from each document.
+                covered = {hit.doc_id for hit in hits[:2]}
+                insertion = 2
+                for position, hit in enumerate(hits[2:], start=2):
+                    if hit.doc_id not in covered:
+                        covered.add(hit.doc_id)
+                        insertion = position + 1
+                hits[insertion:insertion] = extra
             pairs = relationship_evidence(records, retrieval_question) if len(records) > 1 and compare_requested(question) else []
-            if pairs:
+            if pairs or (library and extra):
                 for offset, hit in enumerate(hit for pair in pairs for hit in (pair.left, pair.right)):
                     hit.cite_id = f"s{offset:02d}"
                 for offset, hit in enumerate(hits, start=2 * len(pairs)):
@@ -429,13 +463,14 @@ class Workbench:
 
         index = self.get(doc_id)
         record = index.record
-        instruction = instruction_for(record.classification)
+        classification = self.classification(doc_id)["classification"]
+        instruction = instruction_for(classification)
         result = self.extract(doc_id, instruction, use_rerank=use_rerank)
         verdict = decide_fields(result.fields, result.summary)
         payload = {
             "doc_id": record.doc_id,
             "filename": record.filename,
-            "classification": record.classification,
+            "classification": classification,
             "instruction": instruction,
             "summary": result.summary,
             "fields": result.fields,

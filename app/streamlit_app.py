@@ -30,6 +30,7 @@ from diw.parsing import DocumentParseError, IngestionCancelled
 from diw.pipeline import CloudAccessError, Workbench
 from diw.preview import PDFIUM_LOCK, render_page
 from diw.types import Citation
+from diw.classify import DOCUMENT_TYPES
 from diw.workflows import instruction_for
 from ingestion_jobs import IngestionJob, IngestionJobs
 
@@ -266,7 +267,7 @@ def _documents(workbench, records) -> None:
                 st.button("Open PDF", on_click=_focus_doc, args=(record.doc_id, "", 1))
             _local_search(workbench, record)
             with st.expander("Technical details"):
-                st.write(record.classification_reason)
+                st.write(workbench.classification(record.doc_id)["classification_reason"])
                 for warning in record.warnings:
                     st.write(warning)
                 if record.page_status:
@@ -723,8 +724,9 @@ def _parser_tables(record) -> None:
 
 
 def _workflow(workbench, record, use_rerank: bool) -> None:
-    st.subheader(f"{record.classification.replace('_', ' ').title()} checklist")
-    st.write(instruction_for(record.classification))
+    classification = workbench.classification(record.doc_id)["classification"]
+    st.subheader(f"{DOCUMENT_TYPES.get(classification, classification)} checklist")
+    st.write(instruction_for(classification))
     path = workbench.workspace.path_for(record.doc_id) / "workflow.json"
     payload = None
     if path.is_file():
