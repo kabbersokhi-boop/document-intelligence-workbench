@@ -88,6 +88,45 @@ def test_saved_mapping_preview_and_signed_followup(tmp_path):
     assert difference and difference[0] > 0 and difference[1] > 0
 
 
+def test_signed_followup_survives_restart_with_the_same_authorized_pdf(tmp_path):
+    settings = replace(_settings(tmp_path), llm_provider="cursor_composer")
+
+    def start_backend():
+        llm = FixtureComposer()
+        bench = Workbench(settings, parser=FixtureParser(), embedder=HashEmbedder(), llm=llm)
+        return TestClient(create_app(bench)), bench, llm
+
+    original, bench, _ = start_backend()
+    records = []
+    for filename in ("pressure.pdf", "another.pdf", "private.pdf"):
+        pdf = _pdf(tmp_path, filename)
+        records.append(bench.ingest(pdf, filename))
+    selected, other, private = records
+    for record in (selected, other):
+        bench.set_cloud_approval(record.doc_id, record.sha256, approved=True)
+
+    question = "What pressure was recorded for RX-435?"
+    initial = original.post("/query", json={"doc_ids": [selected.doc_id], "question": question})
+    assert initial.status_code == 200
+    history = [{"role": "user", "content": question}]
+    token = initial.json()["history_token"]
+    assert re.fullmatch(r"[a-f0-9]{64}", token)
+    followup = {"doc_ids": [selected.doc_id], "question": "What was its unit?",
+                "history": history, "history_token": token}
+
+    restarted, _, llm = start_backend()
+    for doc_ids in ([other.doc_id], [selected.doc_id, other.doc_id], [selected.doc_id, private.doc_id]):
+        assert restarted.post("/query", json={**followup, "doc_ids": doc_ids}).status_code == 403
+    assert restarted.post("/query", json={**followup, "history": [
+        {"role": "user", "content": "An altered question."},
+    ]}).status_code == 403
+    assert not hasattr(llm, "prompt")
+    continued = restarted.post("/query", json=followup)
+    assert continued.status_code == 200, continued.json()
+    assert f"User: {question}" in llm.prompt
+    assert continued.json()["history_token"] != token
+
+
 def test_upload_job_reports_progress_and_cancels_before_publication(tmp_path):
     entered = Event()
     release = Event()

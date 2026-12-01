@@ -12,7 +12,6 @@ import json
 import re
 import shutil
 from contextlib import contextmanager, nullcontext, suppress
-from secrets import token_bytes
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,7 +64,7 @@ class Workbench:
         else:
             self.reranker = None
         self._llm = llm
-        self._history_key = token_bytes(32)
+        self._history_key = self.workspace.history_signing_key() if self._composer else b""
         self.indexes: dict[str, DocumentIndex] = {}
         for index in self.workspace.load_all():
             self.indexes[index.record.doc_id] = index

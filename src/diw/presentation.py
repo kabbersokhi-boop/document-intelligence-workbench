@@ -114,9 +114,12 @@ def presentation_router(bench: Workbench) -> APIRouter:
 
     @router.get("/workspace/options")
     def options():
-        return dict(provider=bench.settings.llm_provider, max_pages=bench.settings.max_pages,
-                    max_upload_mb=bench.settings.max_upload_mb, allowance=bench.settings.cursor_max_runs,
-                    used=len(ledger()), authorization_required=bench.settings.llm_provider == "cursor_composer")
+        settings = bench.settings
+        return dict(provider=settings.llm_provider, max_pages=settings.max_pages,
+                    max_upload_mb=settings.max_upload_mb, allowance=settings.cursor_max_runs,
+                    used=len(ledger()), authorization_required=(
+                        settings.llm_provider == "cursor_composer" and not settings.cursor_ai_always_on
+                    ))
 
     @router.post("/workspace/reconcile")
     def reconcile_documents(body: ReconcileIn):

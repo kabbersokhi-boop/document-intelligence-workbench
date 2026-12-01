@@ -98,6 +98,7 @@ def test_api_requires_attestation_and_exact_hash(tmp_path):
     client = TestClient(create_app(bench))
     upload = client.post("/documents", files={"file": ("unfamiliar.pdf", b"The sample serial is ML-20.")})
     assert upload.status_code == 200
+    assert client.get("/workspace/options").json()["authorization_required"] is True
     record = client.get("/documents").json()[0]
     doc_id = record["doc_id"]
     assert record["ai_analysis_enabled"] is False
@@ -116,7 +117,7 @@ def test_api_requires_attestation_and_exact_hash(tmp_path):
     assert len(provider.prompts) == 1
 
 
-def test_workspace_wide_ai_access_covers_existing_and_new_documents(tmp_path):
+def test_workspace_wide_ai_access_covers_existing_and_new_documents(tmp_path, monkeypatch):
     settings = replace(_settings(tmp_path), llm_provider="cursor_composer")
     provider = Capture()
     original = Workbench(settings, parser=LocalParser(), embedder=HashEmbedder(), llm=provider)
@@ -125,9 +126,15 @@ def test_workspace_wide_ai_access_covers_existing_and_new_documents(tmp_path):
     existing = original.ingest(source, source.name)
     assert not original.cloud_eligible(existing)
 
-    always_on = replace(settings, cursor_ai_always_on=True)
-    bench = Workbench(always_on, parser=LocalParser(), embedder=HashEmbedder(), llm=provider)
-    client = TestClient(create_app(bench))
+    def make_workbench(config):
+        return Workbench(config, parser=LocalParser(), embedder=HashEmbedder(), llm=provider)
+
+    monkeypatch.setattr("diw.api.load_settings", lambda: replace(settings, cursor_ai_always_on=True))
+    monkeypatch.setattr("diw.api.Workbench", make_workbench)
+    app = create_app()
+    bench = app.state.workbench
+    client = TestClient(app)
+    assert client.get("/workspace/options").json()["authorization_required"] is False
     upload = client.post("/documents", files={"file": ("new.pdf", b"The new synthetic generator has serial QJ-120.")})
     assert upload.status_code == 200
     new_id = upload.json()["doc_id"]

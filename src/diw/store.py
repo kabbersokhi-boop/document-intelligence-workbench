@@ -10,6 +10,8 @@ from typing import TextIO
 from uuid import uuid4
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from secrets import token_bytes
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 
@@ -103,6 +105,26 @@ class Workspace:
 
     def cloud_access_lock(self):
         return self._lock("cloud-access")
+
+    def history_signing_key(self) -> bytes:
+        """Keep conversation signatures valid across restarts of this workspace."""
+        path = self.root / ".history-signing-key"
+        with self._lock("history-signing"):
+            try:
+                key = path.read_bytes()
+            except FileNotFoundError:
+                key = token_bytes(32)
+                with NamedTemporaryFile(dir=self.root, prefix=".history-signing-", delete=False) as output:
+                    temporary = Path(output.name)
+                    try:
+                        output.write(key)
+                        output.flush()
+                        os.replace(temporary, path)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+            if len(key) != 32:
+                raise ValueError("Invalid workspace history signing key.")
+            return key
 
     def ingest_lock(self):
         return self._lock("ingest")

@@ -13,7 +13,7 @@ from __future__ import annotations
 import tempfile
 import shutil
 from collections import Counter
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -49,7 +49,7 @@ class CloudApprovalIn(BaseModel):
 
 def create_app(workbench: Workbench | None = None) -> FastAPI:
     app = FastAPI(title="Document Intelligence Workbench", version="0.2.0")
-    app.state.workbench = workbench if workbench is not None else Workbench(replace(load_settings(), cursor_ai_always_on=False))
+    app.state.workbench = workbench if workbench is not None else Workbench(load_settings())
     app.include_router(presentation_router(app.state.workbench))
 
     @app.get("/health")
