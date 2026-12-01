@@ -25,6 +25,7 @@ from diw.pipeline import CloudAccessError, Workbench
 from diw.preview import PDFIUM_LOCK, render_page
 from diw.reconciliation import reconcile
 from diw.rfq import analyse_rfq, save_report
+from diw.rfq_lines import MAX_ENQUIRY_CHARS, RFQInputError, analyse_lines, is_multi_enquiry
 from diw.secrets import redact
 from diw.types import Citation
 from diw.workflows import instruction_for
@@ -58,10 +59,12 @@ RFQDocumentId = Annotated[str, Field(pattern=r"^[a-f0-9]{8,32}$")]
 
 
 class RFQIn(BaseModel):
-    enquiry_text: str = Field(default="", max_length=8000)
+    enquiry_text: str = Field(default="", max_length=MAX_ENQUIRY_CHARS)
+    review_mode: str = Field(default="single", pattern="^(single|multi)$")
+    use_composer: bool = False
     enquiry_id: RFQDocumentId | None = None
     catalogue_ids: list[RFQDocumentId] = Field(min_length=1, max_length=4)
-    approved_documents: dict[RFQDocumentId, Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] = Field(max_length=5)
+    approved_documents: dict[RFQDocumentId, Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] = Field(default_factory=dict, max_length=5)
     authorized_to_share: bool = False
 
 
@@ -152,7 +155,10 @@ def presentation_router(bench: Workbench) -> APIRouter:
     def list_rfq():
         reports = [json.loads(path.read_text(encoding="utf-8")) for path in rfq_reports.glob("*.json")]
         reports.sort(key=lambda report: report["created_at"], reverse=True)
-        return [{key: report[key] for key in ("id", "created_at", "catalogues", "overall")} for report in reports]
+        return [{key: report[key] for key in ("id", "created_at", "catalogues", "overall")} |
+                {"review_mode": report.get("review_mode", "single"), "summary": report.get("summary"),
+                 "enquiry_filename": report.get("enquiry_filename")}
+                for report in reports]
 
     @router.get("/workspace/rfq/{report_id}")
     def get_rfq(report_id: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]):
@@ -167,12 +173,22 @@ def presentation_router(bench: Workbench) -> APIRouter:
         ids = body.catalogue_ids
         if bool(enquiry) == bool(body.enquiry_id) or len(set(ids)) != len(ids) or body.enquiry_id in ids:
             raise HTTPException(400, "Select one enquiry and distinct catalogue PDFs.")
-        if not body.authorized_to_share:
+        if (body.review_mode == "single" or body.use_composer) and not body.authorized_to_share:
             raise HTTPException(403, "Confirm permission to share the enquiry and selected catalogue excerpts.")
+        if body.review_mode == "single" and len(enquiry) > 8000:
+            raise HTTPException(422, "Single-item enquiries support up to 8,000 text characters.")
         for doc_id in [*ids, *([body.enquiry_id] if body.enquiry_id else [])]:
             record_for(doc_id)
         try:
-            report = analyse_rfq(bench, enquiry, body.enquiry_id, ids, body.approved_documents)
+            if body.review_mode == "multi":
+                report = analyse_lines(bench, enquiry, body.enquiry_id, ids, body.approved_documents,
+                                       use_composer=body.use_composer)
+            else:
+                if is_multi_enquiry(enquiry, record_for(body.enquiry_id) if body.enquiry_id else None):
+                    raise RFQInputError("This enquiry has multiple requested items. Choose Multi-item RFQ / BOQ.")
+                report = analyse_rfq(bench, enquiry, body.enquiry_id, ids, body.approved_documents)
+        except RFQInputError as exc:
+            raise HTTPException(422, str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(404, "A selected document is unavailable.") from exc
         except GenerationError as exc:

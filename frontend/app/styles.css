@@ -324,3 +324,12 @@ input[type=checkbox]{accent-color:var(--forest);width:15px;height:15px}
 .rfq-questions > div { padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; }
 .rfq-questions h3 { margin: 0; }
 .rfq-questions ul { margin-bottom: 0; padding-left: 20px; }
+.rfq-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 8px; margin: 14px 0; }
+.rfq-summary > div { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.rfq-summary dt { color: var(--muted); font-size: 13px; }
+.rfq-summary dd { margin: 4px 0 0; font-size: 22px; font-weight: 650; }
+.rfq-items th[scope=row] { white-space: nowrap; }
+.rfq-items .document-button[aria-expanded=true] svg { transform: rotate(180deg); }
+.rfq-item-detail { padding: 8px 0; }
+.rfq-item-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; padding: 8px; background: var(--background); }
+.rfq-item-detail .rfq-table td { white-space: normal; }
