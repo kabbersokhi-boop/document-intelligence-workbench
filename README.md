@@ -1,8 +1,8 @@
-# Papertrail
+# Document Intelligence Workbench
 
 **Document intelligence and evidence-backed business workflows.**
 
-Papertrail is a local-first PDF workspace for finding information, extracting structured records and reviewing requirements across business documents. It combines retrieval-augmented generation (RAG), document layout analysis and deterministic checks. The application is a working single-workspace prototype, not a hosted enterprise service.
+Document Intelligence Workbench is a local-first PDF workspace for finding information, extracting structured records and reviewing requirements across business documents. It combines retrieval-augmented generation (RAG), document layout analysis and deterministic checks. The application is a working single-workspace prototype, not a hosted enterprise service.
 
 ## Capabilities
 
