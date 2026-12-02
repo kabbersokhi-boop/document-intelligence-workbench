@@ -4,6 +4,7 @@ import { Fragment, useEffect, useState } from 'react';
 import { ArrowRight, ArrowUpRight, ChevronDown, Download, FileSearch } from 'lucide-react';
 import { api, Citation, csv, Document, download, message, OpenSource, post, Receipt } from './api';
 import { DocumentSelect, RunDetails } from './studio';
+import { IntakeDraft, IntakeResult, IntakeTable } from './rfq-intake';
 
 const statuses: Record<string, string> = {
   confirmed_match: 'Catalogue match',
@@ -13,6 +14,7 @@ const statuses: Record<string, string> = {
   conflict: 'Conflicting specification',
   insufficient_evidence: 'Insufficient evidence',
   missing_requirement: 'Missing customer requirement',
+  not_specified: 'Optional · not specified',
   engineering_review: 'Engineering review required',
   review_required: 'Review required',
 };
@@ -22,7 +24,7 @@ const catalogueScope = 'Catalogue evidence only. Verify engineering approval, st
 type ReviewRow = {
   field: string; label: string; value: string | null; status: string;
   customer_source: string | null; customer_quote: string | null;
-  catalogue_source: string | null; catalogue_quote: string | null; ambiguous: boolean;
+  catalogue_source: string | null; catalogue_quote: string | null; ambiguous: boolean; reviewer_supplied?: boolean;
 };
 
 type ReviewCounts = { total: number; confirmed: number; clarification: number; conflicts: number; engineering: number };
@@ -110,7 +112,11 @@ function ReportView({ report, onSource }: { report: SingleReport; onSource: Open
 export function RFQ({ documents, onSource, onRun }: { documents: Document[]; onSource: OpenSource; onRun: () => void }) {
   const [mode, setMode] = useState<'single' | 'multi'>('single');
   const [useComposer, setUseComposer] = useState(false);
-  const [method, setMethod] = useState<'paste' | 'pdf'>('paste');
+  const [method, setMethod] = useState<'paste' | 'pdf' | 'email'>('paste');
+  const [draft, setDraft] = useState<IntakeDraft>();
+  const [emailAuthorized, setEmailAuthorized] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
+  const [catalogueFilter, setCatalogueFilter] = useState('');
   const [text, setText] = useState('');
   const [enquiry, setEnquiry] = useState('');
   const [catalogues, setCatalogues] = useState<string[]>([]);
@@ -120,10 +126,16 @@ export function RFQ({ documents, onSource, onRun }: { documents: Document[]; onS
   const [report, setReport] = useState<Report>();
   const [saved, setSaved] = useState<SavedReport[]>([]);
   const selected = documents.filter(doc => catalogues.includes(doc.doc_id) || (method === 'pdf' && doc.doc_id === enquiry));
-  const external = mode === 'single' || useComposer;
+  const email = mode === 'multi' && method === 'email';
+  const external = mode === 'single' || (useComposer && !email);
   const maxLength = mode === 'single' ? 8000 : 12000;
-  const ready = (!external || authorized) && catalogues.length > 0 && (method === 'paste' ? Boolean(text.trim()) && text.length <= maxLength : Boolean(enquiry))
+  const textReady = Boolean(text.trim()) && text.length <= maxLength;
+  const draftReady = Boolean(draft?.items.length && draft.items.every(item => item.values.product?.trim()));
+  const inputReady = email ? textReady && draftReady && confirmed : method === 'paste' ? textReady : Boolean(enquiry);
+  const ready = inputReady && (!external || authorized) && catalogues.length > 0
     && selected.length === catalogues.length + (method === 'pdf' ? 1 : 0);
+  const matchingCatalogues = documents.filter(doc => (method !== 'pdf' || doc.doc_id !== enquiry)
+    && doc.filename.toLowerCase().includes(catalogueFilter.trim().toLowerCase()));
 
   useEffect(() => {
     const controller = new AbortController();
@@ -132,17 +144,37 @@ export function RFQ({ documents, onSource, onRun }: { documents: Document[]; onS
     return () => controller.abort();
   }, []);
 
+  function resetDraft() {
+    setDraft(undefined); setConfirmed(false); setEmailAuthorized(false);
+  }
+
+  async function extractEmail() {
+    if (!email || !textReady || !emailAuthorized || busy || draft) return;
+    setBusy(true); setProblem(''); setEmailAuthorized(false); setConfirmed(false);
+    try {
+      const result = await api<IntakeResult>('/workspace/rfq/extract-email', post({
+        enquiry_text: text, authorized_to_share: true,
+      }));
+      setDraft({ ...result, items: result.items.map(item => ({ ...item, id: crypto.randomUUID() })) });
+    } catch (error) { setProblem(message(error)); }
+    finally { setBusy(false); onRun(); }
+  }
+
   async function run(event: React.FormEvent) {
     event.preventDefault();
     if (!ready || busy) return;
     setBusy(true); setProblem(''); setAuthorized(false);
     try {
       const next = await api<Report>('/workspace/rfq', post({
-        enquiry_text: method === 'paste' ? text.trim() : '',
+        enquiry_text: method !== 'pdf' ? text : '',
         enquiry_id: method === 'pdf' ? enquiry : null,
         catalogue_ids: catalogues,
         review_mode: mode,
-        use_composer: mode === 'multi' && useComposer,
+        use_composer: mode === 'multi' && useComposer && !email,
+        ...(email ? {
+          reviewed_items: draft?.items.map(({ values, quotes }) => ({ values, quotes })),
+          requirements_confirmed: confirmed,
+        } : {}),
         authorized_to_share: external && authorized,
         approved_documents: external ? Object.fromEntries(selected.map(doc => [doc.doc_id, doc.sha256])) : {},
       }));
@@ -167,40 +199,59 @@ export function RFQ({ documents, onSource, onRun }: { documents: Document[]; onS
       <fieldset disabled={busy}>
         <legend>Review format</legend>
         <div className="rfq-method">
-          <label className="check"><input type="radio" checked={mode === 'single'} onChange={() => {setMode('single'); setAuthorized(false);}}/> Single item</label>
-          <label className="check"><input type="radio" checked={mode === 'multi'} onChange={() => {setMode('multi'); setAuthorized(false);}}/> Multi-item RFQ / BOQ</label>
+          <label className="check"><input type="radio" checked={mode === 'single'} onChange={() => {setMode('single'); if (method === 'email') setMethod('paste'); setAuthorized(false); resetDraft();}}/> Single item</label>
+          <label className="check"><input type="radio" checked={mode === 'multi'} onChange={() => {setMode('multi'); setAuthorized(false); resetDraft();}}/> Multi-item RFQ / BOQ</label>
         </div>
         {mode === 'multi' && <small>Up to 10 line items. Use an indexed BOQ table, or paste one numbered or bulleted line per item.</small>}
       </fieldset>
       <fieldset disabled={busy}>
         <legend>Customer enquiry</legend>
         <div className="rfq-method">
-          <label className="check"><input type="radio" checked={method === 'paste'} onChange={() => {setMethod('paste'); setAuthorized(false);}}/> Paste enquiry</label>
-          <label className="check"><input type="radio" checked={method === 'pdf'} onChange={() => {setMethod('pdf'); setAuthorized(false);}}/> Indexed PDF</label>
+          <label className="check"><input type="radio" checked={method === 'paste'} onChange={() => {setMethod('paste'); setAuthorized(false); resetDraft();}}/> Paste enquiry</label>
+          <label className="check"><input type="radio" checked={method === 'pdf'} onChange={() => {setMethod('pdf'); setAuthorized(false); resetDraft();}}/> Indexed PDF</label>
+          {mode === 'multi' && <label className="check"><input type="radio" checked={email}
+            onChange={() => {setMethod('email'); setAuthorized(false); resetDraft();}}/> Unstructured email</label>}
         </div>
-        {method === 'paste' ? <label className="label-stack"><span>Enquiry text</span><textarea value={text} maxLength={maxLength} rows={5} onChange={e => {setText(e.target.value); setAuthorized(false);}}/></label> :
+        {method !== 'pdf' ? <label className="label-stack"><span>Enquiry text</span><textarea value={text} maxLength={maxLength} rows={5} onChange={e => {setText(e.target.value); setAuthorized(false); resetDraft();}}/></label> :
           <DocumentSelect label="Enquiry PDF" value={enquiry} documents={documents.filter(doc => !catalogues.includes(doc.doc_id))}
             onSelect={id => {setEnquiry(id); setAuthorized(false);}}/>}
+        {email && (draft ? <>
+          <IntakeTable draft={draft} onChange={updated => {setDraft(updated); setConfirmed(false);}}/>
+          <label className="check"><input type="checkbox" checked={confirmed} disabled={!draftReady}
+            onChange={event => setConfirmed(event.target.checked)}/> I reviewed the requirements against the email.</label>
+        </> : <div className="rfq-email-extract">
+          <label className="check"><input type="checkbox" checked={emailAuthorized} onChange={event => setEmailAuthorized(event.target.checked)}/>
+            I authorize sending the pasted email to Composer.</label>
+          <button type="button" className="button secondary" disabled={!emailAuthorized || !textReady}
+            onClick={() => void extractEmail()}>{busy ? 'Extracting…' : 'Extract requirements with AI'}</button>
+        </div>)}
       </fieldset>
       <fieldset disabled={busy}>
         <legend>Technical catalogues</legend>
+        <div className="rfq-catalogue-filter">
+          <label className="label-stack">Filter catalogues by filename
+            <input type="search" value={catalogueFilter} onChange={event => setCatalogueFilter(event.target.value)}/>
+          </label>
+          <span role="status">{catalogues.length} of 4 selected</span>
+        </div>
+        {matchingCatalogues.length === 0 && <p>No catalogues match this filename.</p>}
         <div className="rfq-catalogues">
-          {documents.filter(doc => method !== 'pdf' || doc.doc_id !== enquiry).map(doc => <label className="check" key={doc.doc_id}>
+          {matchingCatalogues.map(doc => <label className="check" key={doc.doc_id}>
             <input type="checkbox" checked={catalogues.includes(doc.doc_id)} disabled={catalogues.length === 4 && !catalogues.includes(doc.doc_id)}
               onChange={e => {setCatalogues(items => e.target.checked ? [...items, doc.doc_id] : items.filter(id => id !== doc.doc_id)); setAuthorized(false);}}/>
             {doc.filename}
           </label>)}
         </div>
       </fieldset>
-      {mode === 'multi' && <label className="check">
+      {mode === 'multi' && !email && <label className="check">
         <input type="checkbox" checked={useComposer} disabled={busy} onChange={e => {setUseComposer(e.target.checked); setAuthorized(false);}}/>
         Add Composer engineering handoff notes · up to one run
       </label>}
       <div className="control-footer">
         {external ? <label className="check rfq-approval"><input type="checkbox" checked={authorized} disabled={busy} onChange={e => setAuthorized(e.target.checked)}/>
           I am authorized to share this enquiry and relevant excerpts from the selected PDFs with Composer.</label> :
-          <small>Local review. Documents stay on this device.</small>}
-        <button className="button primary" disabled={!ready || busy}>{busy ? 'Working…' : 'Review enquiry'} <ArrowRight size={16}/></button>
+          <small>{email ? 'Catalogue assessment runs locally.' : 'Local review. Documents stay on this device.'}</small>}
+        <button className="button primary" disabled={!ready || busy}>{busy ? 'Working…' : email ? 'Review catalogues locally' : 'Review enquiry'} <ArrowRight size={16}/></button>
       </div>
     </form>
     {problem && <p className="notice error" role="alert">{problem}</p>}
@@ -219,7 +270,7 @@ function exportMultiCsv(report: MultiReport) {
   return csv([
     ['Item ID', 'Customer line', 'Product', 'Quantity', 'Unit', 'Item disposition', 'Documented configuration',
       'Requirement', 'Customer value', 'Finding', 'Catalogue quote', 'Catalogue source', 'Customer quote', 'Customer source',
-      'Customer clarification', 'Engineering handoff', 'Handoff evidence', 'Related catalogue evidence', 'Evidence budget limited', 'Review scope', 'Input warnings'],
+      'Customer clarification', 'Engineering handoff', 'Handoff evidence', 'Related catalogue evidence', 'Evidence budget limited', 'Review scope', 'Input warnings', 'Customer value source'],
     ...report.items.flatMap(item => {
       const questions = report.customer_questions.filter(entry => entry.item_id === item.id);
       const notes = report.engineering_handoff.filter(entry => entry.item_id === item.id);
@@ -230,6 +281,7 @@ function exportMultiCsv(report: MultiReport) {
         notes.map(entry => entry.question).join(' | '),
         notes.filter(entry => entry.source).map(entry => [source(entry.source), entry.quote].join(' · ')).join(' | '),
         item.related_sources.map(source).join(' | '), item.evidence_budget_limited ? 'Yes' : 'No', catalogueScope, report.input_warnings?.join(' | '),
+        row.reviewer_supplied ? 'Entered by reviewer' : source(row.customer_source),
       ]);
     }),
   ]);
@@ -278,16 +330,20 @@ function MultiReportView({ report, onSource }: { report: MultiReport; onSource: 
           <tr hidden={!open} id={`rfq-detail-${item.id}`}><td colSpan={4}>
             {open && <div className="rfq-item-detail">
               <strong>Original customer line</strong> {source(item.customer_source, `Line ${item.reference} customer evidence`)}
-              <pre>{item.customer_quote}</pre>
+              <pre>{item.customer_quote || 'No email quotation supplied.'}</pre>
               {item.evidence_budget_limited && <p className="notice">Some evidence exceeded the review budget. Review this item manually.</p>}
               <table className="data-table rfq-table">
                 <thead><tr><th>Requirement</th><th>Customer request</th><th>Finding</th><th>Catalogue evidence</th></tr></thead>
-                <tbody>{item.requirements.map(row => <tr key={row.field}>
-                  <td>{row.label}</td><td>{row.value ?? 'Not provided'}</td><td>{statuses[row.status]}</td>
+                <tbody>{item.requirements.filter(row => row.status !== 'not_specified').map(row => <tr key={row.field}>
+                  <td>{row.label}</td><td>{row.value ?? 'Not provided'}{row.reviewer_supplied && <small>Entered by reviewer</small>}</td><td>{statuses[row.status]}</td>
                   <td>{row.catalogue_quote && <small>{row.catalogue_quote}</small>}
                     {source(row.catalogue_source, `Line ${item.reference} ${row.label} catalogue evidence`)}</td>
                 </tr>)}</tbody>
               </table>
+              {item.requirements.some(row => row.status === 'not_specified') && <details>
+                <summary>Unspecified optional fields</summary>
+                <p>{item.requirements.filter(row => row.status === 'not_specified').map(row => row.label).join(' · ')}</p>
+              </details>}
               {item.related_sources.length > 0 && <div className="reconcile-sources">
                 <small>Related catalogue evidence</small>
                 {item.related_sources.map(key => <Fragment key={key}>{source(key, `Line ${item.reference} related evidence`)}</Fragment>)}

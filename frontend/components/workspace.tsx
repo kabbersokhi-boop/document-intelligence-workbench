@@ -169,7 +169,7 @@ export default function Workspace() {
   return <div className="workspace">
     {mobileNav && <button className="nav-backdrop" aria-label="Close navigation" onClick={() => setMobileNav(false)}/>}
     <aside className={`sidebar ${mobileNav ? 'mobile-open' : ''}`} aria-label="Workspace navigation">
-      <div className="brand"><div className="brand-icon"><span/><span/><span/></div><div><strong>Papertrail</strong><small>Document workspace</small></div><button className="icon-button mobile-only" aria-label="Close navigation" onClick={() => setMobileNav(false)}><X size={19}/></button></div>
+      <div className="brand"><div className="brand-icon"><span/><span/><span/></div><strong>Document Intelligence Workbench</strong><button className="icon-button mobile-only" aria-label="Close navigation" onClick={() => setMobileNav(false)}><X size={19}/></button></div>
       <button className="new-chat" onClick={() => start()} disabled={Boolean(pending)}><Plus size={19}/> New conversation</button>
       <nav className="primary-nav" aria-label="Workspace areas">{tabs.filter(tab => tab.key !== 'settings').map(tab => <button key={tab.key} type="button" className={view === tab.key ? 'active' : ''} aria-current={view === tab.key ? 'page' : undefined} onClick={() => navigate(tab.key)}><tab.icon size={17}/><span>{tab.name}</span></button>)}</nav>
       <div className="sidebar-history">

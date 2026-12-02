@@ -23,8 +23,8 @@ from diw.chunking import chunk_blocks
 from diw.classify import CLASSIFIER_VERSION, classify_blocks
 from diw.config import Settings, load_settings
 from diw.evidence import (
-    compare_requested, focus_row, identifiers, query_terms, question_parts, relationship_evidence,
-    requested_pages, supplement_technical_evidence,
+    compare_requested, dimension_keys, focus_row, identifiers, query_terms, question_parts, relationship_evidence,
+    requested_pages, requested_topics, supplement_technical_evidence, topic_neighbors, topic_overlap, topic_terms,
 )
 from diw.generation import GenerationError, GroundedGenerator, build_llm
 from diw.parsing import DoclingParser, DocumentParseError, IngestionCancelled, ParseResult, available_memory_kib
@@ -261,16 +261,17 @@ class Workbench:
         k = 10 if size > 250 else 8 if size > 40 else 6
         return self._search_indexes([index], query, use_rerank=use_rerank, k=k)
 
-    def search_library(self, query: str, *, use_rerank: bool = True, k: int = 6, doc_ids: list[str] | None = None):
+    def search_library(self, query: str, *, use_rerank: bool = True, k: int = 6, doc_ids: list[str] | None = None,
+                       cover_topics: bool = False):
         indexes = list(self.indexes.values()) if doc_ids is None else [self.get(doc_id) for doc_id in doc_ids]
         if not indexes:
             return []
-        top = self._search_indexes(indexes, query, use_rerank=use_rerank, k=k)
+        top = self._search_indexes(indexes, query, use_rerank=use_rerank, k=k, cover_topics=cover_topics)
         for offset, hit in enumerate(top):
             hit.cite_id = f"s{offset:02d}"
         return top
 
-    def _search_indexes(self, indexes, query: str, *, use_rerank: bool, k: int):
+    def _search_indexes(self, indexes, query: str, *, use_rerank: bool, k: int, cover_topics: bool = False):
         if self._uses_workspace_models:
             try:
                 self.workspace.claim_model_owner()
@@ -278,6 +279,9 @@ class Workbench:
                 raise GenerationError("Another Workbench process owns the models for this workspace.") from exc
         try:
             with self.workspace.compute_lock(blocking=False):
+                topics = requested_topics(query) if cover_topics else []
+                if topics:
+                    return self._search_topics(indexes, query, topics, use_rerank=use_rerank, k=k)
                 return self._search_targets(indexes, query, use_rerank=use_rerank, k=k)
         except BlockingIOError as exc:
             raise GenerationError("The workspace is preparing document search. Try again when it finishes.") from exc
@@ -300,7 +304,86 @@ class Workbench:
             unique.setdefault((hit.doc_id, hit.chunk.chunk_id), hit)
         return list(unique.values())[:k]
 
-    def _rank_indexes(self, indexes, query: str, *, k: int, use_rerank: bool):
+    def _search_topics(self, indexes, query, topics, *, use_rerank: bool, k: int):
+        """Give each requested facet a turn before filling the remaining context."""
+        overall = self._rank_indexes(indexes, query, k=k, use_rerank=use_rerank)
+        records = {index.record.doc_id: index.record for index in indexes}
+        selected = {}
+        covered_docs = set()
+        doc_alternatives = {}
+        context = []
+        table_context = []
+        option_context = []
+        dimensions = dimension_keys(query)
+        exact_dimensions = [
+            Hit(chunk, 0.0, None, None, doc_id=record.doc_id, filename=record.filename)
+            for record in records.values() for chunk in record.chunks
+            if dimensions and dimension_keys(chunk.text) & dimensions
+        ]
+        dimension_chunks = {(hit.doc_id, hit.chunk.chunk_id) for hit in exact_dimensions}
+
+        def add(hit):
+            selected.setdefault((hit.doc_id, hit.chunk.chunk_id), hit)
+            covered_docs.add(hit.doc_id)
+
+        if overall:
+            add(overall[0])
+        collect_sequence = bool(re.search(r"\b(?:process|sequence|stages?|steps?)\b", query, re.I))
+        for topic in topics:
+            terms = topic_terms(topic)
+            per_doc = {}
+            ranked = self._rank_indexes(indexes, topic, k=max(8, k), use_rerank=False, per_doc=per_doc)
+            candidates = list({(hit.doc_id, hit.chunk.chunk_id): hit
+                               for hit in ranked + [hit for hits in per_doc.values() for hit in hits] + exact_dimensions}.values())
+            scored = [(topic_overlap(terms, hit.chunk), hit) for hit in candidates]
+            scored = [entry for entry in scored if entry[0]]
+            scored.sort(key=lambda entry: (
+                (entry[1].doc_id, entry[1].chunk.chunk_id) not in dimension_chunks,
+                -entry[0], -len(terms & topic_terms(entry[1].chunk.section_label)),
+            ))
+            if not scored:
+                continue
+            _, best = scored[0]
+            add(best)
+            if (best.doc_id, best.chunk.chunk_id) in dimension_chunks and best.chunk.table_rows:
+                table_context.extend(hit for hit in topic_neighbors(best, records[best.doc_id]) if hit.chunk.table_rows)
+            for score, hit in scored:
+                if score < min(2, len(terms)):
+                    continue
+                if hit.doc_id not in doc_alternatives or score > doc_alternatives[hit.doc_id][0]:
+                    doc_alternatives[hit.doc_id] = (score, hit)
+            if collect_sequence and re.search(r"\b(?:inspection|review|approval|testing|process)\b", topic, re.I):
+                context.extend(topic_neighbors(best, records[best.doc_id]))
+            elif re.search(r"\b(?:options|alternatives|variants)\b", topic, re.I):
+                # A distinct document may represent different options. Prefer
+                # a responsive heading before opening nearby rows or text.
+                responsive = []
+                for score, hit in scored:
+                    if score < min(2, len(terms)):
+                        continue
+                    neighbors = topic_neighbors(hit, records[hit.doc_id])
+                    tables = [neighbor for neighbor in neighbors if neighbor.chunk.table_rows]
+                    heading = len(terms & topic_terms(hit.chunk.section_label))
+                    responsive.append((heading, bool(tables), score, hit, tables or neighbors[:1]))
+                per_source = {}
+                for _, _, _, hit, neighbors in sorted(responsive, key=lambda entry: entry[:3], reverse=True):
+                    per_source.setdefault(hit.doc_id, (hit, neighbors))
+                for hit, neighbors in list(per_source.values())[:4]:
+                    option_context.extend([hit, *neighbors])
+            elif re.search(r"\b(?:process|workflow|manufacturing|assembly)\b", topic, re.I):
+                context.extend(topic_neighbors(best, records[best.doc_id]))
+
+        for doc_id, (_, hit) in doc_alternatives.items():
+            if doc_id not in covered_docs:
+                add(hit)
+        for hit in table_context + option_context + context:
+            add(hit)
+        for hit in overall:
+            add(hit)
+        return list(selected.values())[:min(16, max(k, len(topics) + len(indexes) + 4))]
+
+    def _rank_indexes(self, indexes, query: str, *, k: int, use_rerank: bool,
+                      per_doc: dict[str, list[Hit]] | None = None):
         query_vec = np.asarray(self.embedder.embed_query(query), dtype=np.float32)
         terms = query_terms(query)
         codes = identifiers(query)
@@ -313,6 +396,8 @@ class Workbench:
             candidates = min(96, max(24, count // 3, record.page_count // 6))
             breadth = min(candidates, max(8, k, 8 + count // 80))
             hits = index.search(query, self.embedder, k=breadth, candidates=candidates, query_vec=query_vec)
+            if per_doc is not None:
+                per_doc[record.doc_id] = hits
             pages = requested_pages(query, record.page_count)
             for offset, chunk in enumerate(record.chunks):
                 key = (record.doc_id, chunk.chunk_id)
@@ -398,7 +483,9 @@ class Workbench:
                 retrieval_question = " ".join([question, *reversed([item[:400] for item in prior_questions])])
             if library:
                 k = 8 if any(record.page_count > 120 for record in records) or len(records) > 2 else 6
-                hits = self.search_library(retrieval_question, use_rerank=use_rerank, k=k, doc_ids=doc_ids)
+                hits = self.search_library(retrieval_question, use_rerank=use_rerank, k=k, doc_ids=doc_ids, cover_topics=True)
+            elif requested_topics(retrieval_question):
+                hits = self._search_indexes([self.get(doc_ids[0])], retrieval_question, use_rerank=use_rerank, k=8, cover_topics=True)
             else:
                 hits = self.search(doc_ids[0], retrieval_question, use_rerank=use_rerank)
             if not compare_requested(question):
@@ -419,6 +506,15 @@ class Workbench:
                         insertion = position + 1
                 hits[insertion:insertion] = extra
             pairs = relationship_evidence(records, retrieval_question) if len(records) > 1 and compare_requested(question) else []
+            if pairs and requested_topics(retrieval_question):
+                # Shared footer details are weak evidence for a specific
+                # technical facet. Retain linked identifiers or topic evidence.
+                codes = identifiers(retrieval_question)
+                facets = [topic_terms(topic) for topic in requested_topics(retrieval_question)]
+                pairs = [pair for pair in pairs if identifiers(pair.label) & codes or any(
+                    all(topic_overlap(terms, hit.chunk) >= min(2, len(terms)) for hit in (pair.left, pair.right))
+                    for terms in facets
+                )]
             if pairs or (library and extra):
                 for offset, hit in enumerate(hit for pair in pairs for hit in (pair.left, pair.right)):
                     hit.cite_id = f"s{offset:02d}"

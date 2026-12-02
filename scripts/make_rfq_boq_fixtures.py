@@ -1,4 +1,4 @@
-"""Generate fictional, text-layer RFQ fixtures for Papertrail."""
+"""Generate fictional, text-layer RFQ fixtures for Document Intelligence Workbench."""
 
 from pathlib import Path
 
@@ -32,7 +32,7 @@ def table_pdf(filename, title, subtitle, headers, rows, widths):
     table.wrapOn(canvas, width - 76, height - 115)
     table.drawOn(canvas, 38, height - 105 - table._height)
     canvas.setFont("Helvetica-Oblique", 10)
-    canvas.drawString(38, 30, "Synthetic test fixture | Papertrail")
+    canvas.drawString(38, 30, "Synthetic test fixture | Document Intelligence Workbench")
     canvas.save()
 
 

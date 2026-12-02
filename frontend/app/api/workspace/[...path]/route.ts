@@ -4,7 +4,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const documentPath = /^documents\/[a-f0-9]{8,32}(?:\/(?:details|search|pdf|extract|workflow|classification|cloud-approval|pages\/\d{1,4}))?$/;
-const workspacePath = /^workspace\/(?:options|saved|reconcile|(?:rfq|uploads)(?:\/[a-f0-9]{32})?)$/;
+const workspacePath = /^workspace\/(?:options|saved|reconcile|rfq\/extract-email|(?:rfq|uploads)(?:\/[a-f0-9]{32})?)$/;
 
 async function forward(request: NextRequest, context: RouteContext<'/api/workspace/[...path]'>) {
   const { path } = await context.params;

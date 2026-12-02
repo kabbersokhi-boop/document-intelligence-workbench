@@ -252,3 +252,63 @@ def test_optional_handoff_timeout_preserves_and_saves_local_result(tmp_path, mon
     assert app.get(f"/workspace/rfq/{report['id']}").json() == report
     assert app.post("/workspace/rfq", json=payload | {"use_composer": True}).status_code == 403
     assert attempts == [1]
+
+
+def test_repeated_families_and_compound_sizes_bind_to_their_own_rows(tmp_path):
+    app, bench, llm, (catalogue, _), _ = fixture(tmp_path)
+    from diw.parsing import ParseResult
+
+    class SizeParser:
+        def parse(self, path, on_status=None):
+            return ParseResult([
+                ParsedBlock("heading", "ACME Guide Collar - size reference", 1),
+                ParsedBlock("table", "", 1, table_columns=["Bolt size", "Bolt length (mm)"],
+                            table_rows=[["M10", "60"], ["M10", "80"]], boxes=BOXES),
+                ParsedBlock("heading", "Guide Collar Tool - size reference", 2),
+                ParsedBlock("table", "", 2, table_columns=["Bolt size", "Bolt length (mm)"],
+                            table_rows=[["M10", "70"]], boxes=BOXES),
+                ParsedBlock("heading", "Guide Collar - size reference", 3),
+                ParsedBlock("table", "", 3, table_columns=["DIA × LENGTH", "Packing"],
+                            table_rows=[["M10 × 90", "4"]], boxes=BOXES),
+            ], 3)
+
+    bench.parser = SizeParser()
+    source = tmp_path / "acme-sizes.pdf"
+    source.write_bytes(bench.source_pdf(catalogue.doc_id).read_bytes() + b"\n% size fixture\n")
+    different = bench.ingest(source, source.name)
+
+    text = (
+        "1. Guide collars; Qty: 10 pcs; Dimensions: M10 x 60\n"
+        "2. Guide collars; Qty: 20 pcs; Dimensions: M10 × 80 mm; Thread diameter: M10; Length: 80 mm\n"
+        "3. Guide collars; Qty: 30 pcs; Thread diameter: M10; Length: 70 mm\n"
+        "4. Guide collars; Qty: 40 pcs; Dimensions: M10 x 60; Length: 80 mm\n"
+        "5. Guide collar; Qty: 50 pcs; Thread diameter: M10; Length: 90 mm\n"
+        "6. Guide collars; Qty: 20 pcs"
+    )
+    response = app.post("/workspace/rfq", json={"review_mode": "multi", "catalogue_ids": [different.doc_id],
+                                               "enquiry_text": text})
+    assert response.status_code == 200, response.text
+    report = response.json()
+    items = report["items"]
+    assert [item["configuration"] == "confirmed_match" for item in items] == [True, True, False, False, True, False]
+    for index, expected in ((0, ["M10", "60"]), (1, ["M10", "80"]), (4, ["M10 × 90", "4"])):
+        length = next(row for row in items[index]["requirements"] if row["field"] == "length")
+        assert report["citations"][length["catalogue_source"]]["table_rows"] == [expected]
+        assert length["status"] == "confirmed_match"
+    assert all(cite["page_start"] != 2 for cite in report["citations"].values())
+    assert any("disagree" in question for question in items[3]["customer_questions"])
+    assert next(row for row in items[5]["requirements"] if row["field"] == "dimensions")["status"] == "missing_requirement"
+    assert next(row for row in items[0]["requirements"] if row["field"] == "finish")["status"] == "not_specified"
+    assert llm.packets == []
+
+
+def test_family_matching_keeps_qualifiers_and_word_order():
+    from diw.rfq_lines import _family
+
+    assert _family("retaining collars", "Retaining Collar")
+    assert _family("guide collars", "ACME Guide Collar - size reference", catalogue="acme-sizes.pdf")
+    assert not _family("guide collar", "Guide Collar installation tool", catalogue="acme-sizes.pdf")
+    assert not _family("guide collar", "Different guide collar", catalogue="acme-sizes.pdf")
+    assert not _family("guide collar", "REPAIR Guide Collar - size reference", catalogue="acme-sizes.pdf")
+    assert not _family("stainless guide collar", "Guide Collar")
+    assert not _family("guide collar", "Collar guide")

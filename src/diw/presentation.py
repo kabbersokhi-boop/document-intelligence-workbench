@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from diw.classify import DOCUMENT_TYPES
 from diw.cursor_composer import _read_ledger
@@ -25,7 +25,8 @@ from diw.pipeline import CloudAccessError, Workbench
 from diw.preview import PDFIUM_LOCK, render_page
 from diw.reconciliation import reconcile
 from diw.rfq import analyse_rfq, save_report
-from diw.rfq_lines import MAX_ENQUIRY_CHARS, RFQInputError, analyse_lines, is_multi_enquiry
+from diw.rfq_intake import extract_email_requirements, reviewed_requirements
+from diw.rfq_lines import FIELDS, MAX_ENQUIRY_CHARS, MAX_ITEMS, RFQInputError, analyse_lines, is_multi_enquiry
 from diw.secrets import redact
 from diw.types import Citation
 from diw.workflows import instruction_for
@@ -58,10 +59,23 @@ class ReconcileIn(BaseModel):
 RFQDocumentId = Annotated[str, Field(pattern=r"^[a-f0-9]{8,32}$")]
 
 
+class RFQEmailIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enquiry_text: str = Field(min_length=1, max_length=MAX_ENQUIRY_CHARS)
+    authorized_to_share: bool = False
+
+
+class ReviewedRFQItem(BaseModel):
+    values: dict[str, Annotated[str, Field(max_length=600)]] = Field(max_length=len(FIELDS))
+    quotes: list[Annotated[str, Field(max_length=2000)]] = Field(max_length=4)
+
+
 class RFQIn(BaseModel):
     enquiry_text: str = Field(default="", max_length=MAX_ENQUIRY_CHARS)
     review_mode: str = Field(default="single", pattern="^(single|multi)$")
     use_composer: bool = False
+    reviewed_items: list[ReviewedRFQItem] | None = Field(default=None, min_length=1, max_length=MAX_ITEMS)
+    requirements_confirmed: bool = False
     enquiry_id: RFQDocumentId | None = None
     catalogue_ids: list[RFQDocumentId] = Field(min_length=1, max_length=4)
     approved_documents: dict[RFQDocumentId, Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] = Field(default_factory=dict, max_length=5)
@@ -160,6 +174,19 @@ def presentation_router(bench: Workbench) -> APIRouter:
                  "enquiry_filename": report.get("enquiry_filename")}
                 for report in reports]
 
+    @router.post("/workspace/rfq/extract-email")
+    def extract_rfq_email(body: RFQEmailIn):
+        if not body.authorized_to_share:
+            raise HTTPException(403, "Confirm permission to send the pasted customer email to Composer.")
+        try:
+            draft = extract_email_requirements(bench, body.enquiry_text)
+        except RFQInputError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except GenerationError as exc:
+            fail(exc)
+        draft["receipt"] = public_receipt(draft["receipt"])
+        return draft
+
     @router.get("/workspace/rfq/{report_id}")
     def get_rfq(report_id: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]):
         path = rfq_reports / f"{report_id}.json"
@@ -173,6 +200,11 @@ def presentation_router(bench: Workbench) -> APIRouter:
         ids = body.catalogue_ids
         if bool(enquiry) == bool(body.enquiry_id) or len(set(ids)) != len(ids) or body.enquiry_id in ids:
             raise HTTPException(400, "Select one enquiry and distinct catalogue PDFs.")
+        if body.requirements_confirmed and body.reviewed_items is None:
+            raise HTTPException(422, "Add reviewed items before confirming the requirements.")
+        if body.reviewed_items is not None and (
+                body.review_mode != "multi" or not enquiry or body.use_composer or not body.requirements_confirmed):
+            raise HTTPException(422, "Confirm the reviewed email requirements and use local multi-item assessment.")
         if (body.review_mode == "single" or body.use_composer) and not body.authorized_to_share:
             raise HTTPException(403, "Confirm permission to share the enquiry and selected catalogue excerpts.")
         if body.review_mode == "single" and len(enquiry) > 8000:
@@ -181,8 +213,10 @@ def presentation_router(bench: Workbench) -> APIRouter:
             record_for(doc_id)
         try:
             if body.review_mode == "multi":
+                reviewed = (reviewed_requirements(enquiry, [item.model_dump() for item in body.reviewed_items])
+                            if body.reviewed_items is not None else None)
                 report = analyse_lines(bench, enquiry, body.enquiry_id, ids, body.approved_documents,
-                                       use_composer=body.use_composer)
+                                       use_composer=body.use_composer, reviewed=reviewed)
             else:
                 if is_multi_enquiry(enquiry, record_for(body.enquiry_id) if body.enquiry_id else None):
                     raise RFQInputError("This enquiry has multiple requested items. Choose Multi-item RFQ / BOQ.")

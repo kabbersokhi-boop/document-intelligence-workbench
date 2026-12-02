@@ -22,8 +22,7 @@ small{font-size:14px}
 .workspace{display:grid;grid-template-columns:270px minmax(0,1fr);height:100dvh;overflow:hidden}
 .sidebar{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0;padding:26px 16px 14px}
 .brand{display:flex;align-items:center;gap:11px;padding:0 8px;margin-bottom:29px}
-.brand strong{display:block;font:650 25px/.95 var(--display);letter-spacing:-.035em}
-.brand small{display:block;color:var(--muted);margin-top:5px;font-size:13px}
+.brand strong{display:block;font:650 21px/1.05 var(--display);letter-spacing:-.025em}
 .brand-icon,.response-mark,.welcome-emblem{display:grid;place-items:center;position:relative;background:var(--forest-dark);color:#e9ede1;border-radius:10px;width:37px;height:37px;flex:none}
 .brand-icon span,.response-mark span,.welcome-emblem span{width:49%;height:2px;background:currentColor;position:absolute;border-radius:2px;transform:rotate(-24deg) translateY(calc(var(--step,0)*4px))}
 .brand-icon span:nth-child(1),.response-mark span:nth-child(1),.welcome-emblem span:nth-child(1){--step:-1}
@@ -333,3 +332,15 @@ input[type=checkbox]{accent-color:var(--forest);width:15px;height:15px}
 .rfq-item-detail { padding: 8px 0; }
 .rfq-item-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; padding: 8px; background: var(--background); }
 .rfq-item-detail .rfq-table td { white-space: normal; }
+.rfq-catalogue-filter,.rfq-email-extract{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin:12px 0}
+.rfq-catalogue-filter .label-stack{flex:1;min-width:180px}
+.rfq-catalogue-filter [role=status]{padding-bottom:8px;white-space:nowrap}
+.rfq-intake{margin:16px 0}
+.rfq-intake>button,.rfq-intake-quotes button{margin-top:8px}
+.rfq-intake input,.rfq-catalogue-filter input{border:1px solid var(--line);border-radius:7px;background:var(--white);padding:7px;max-width:100%;width:100%;font:inherit}
+.rfq-intake-table td{vertical-align:top;min-width:72px}
+.rfq-intake-table td:first-child{min-width:140px}
+.rfq-intake-table td:nth-last-child(2){min-width:170px}
+.rfq-intake-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:7px;margin:10px 0}
+.rfq-intake-quotes textarea{width:100%}
+.rfq-intake .notice{padding-inline-start:28px}

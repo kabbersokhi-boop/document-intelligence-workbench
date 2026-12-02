@@ -34,7 +34,7 @@ from diw.classify import DOCUMENT_TYPES
 from diw.workflows import instruction_for
 from ingestion_jobs import IngestionJob, IngestionJobs
 
-st.set_page_config(page_title="Document Workspace", layout="wide", initial_sidebar_state="auto")
+st.set_page_config(page_title="Document Intelligence Workbench", layout="wide", initial_sidebar_state="auto")
 st.markdown(
     """
     <style>
@@ -140,7 +140,7 @@ def main() -> None:
 
 def _sidebar(runs) -> None:
     with st.sidebar:
-        st.markdown('<div class="brand">Document Workspace</div>', unsafe_allow_html=True)
+        st.markdown('<div class="brand">Document Intelligence Workbench</div>', unsafe_allow_html=True)
         st.button("New conversation", icon=":material/add:", width="stretch", on_click=_new_conversation)
         st.button("Documents", icon=":material/folder_open:", width="stretch", on_click=_navigate, args=("Documents",))
         st.button("Upload PDF", icon=":material/upload:", width="stretch", on_click=_navigate, args=("Documents",))

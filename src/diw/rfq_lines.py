@@ -32,7 +32,7 @@ _ALIASES = {
     "sku": ("part", "part number", "part no", "sku", "item code", "product code", "model"),
     "quantity": ("qty", "quantity", "order quantity", "requested quantity"),
     "unit": ("uom", "unit", "units", "unit of measure"),
-    "dimensions": ("dimensions", "dimension", "size", "nominal size"),
+    "dimensions": ("dimensions", "dimension", "size", "nominal size", "dia length", "diameter length", "thread length"),
     "diameter": ("diameter", "outer diameter", "nominal diameter"),
     "width": ("width",), "thickness": ("thickness",), "height": ("height",),
     "thread_diameter": ("thread", "thread diameter", "thread size", "bolt size", "size range", "thread range"),
@@ -51,7 +51,10 @@ _QUANTITY = re.compile(r"(\d+(?:[,.]\d+)*)(?:\s+([A-Za-z][A-Za-z./ ]{0,20}))?$")
 _UNIT_IN_HEADER = re.compile(r"\((mm|cm|m|in|n|kn|mpa|psi|bar)\)\s*$", re.I)
 _LEADING_QTY = re.compile(r"^(\d+(?:[,.]\d+)*)\s*(pcs?|pieces?|ea|each|sets?|pairs?|kits?|kg|metres?|meters?)\s+(?:of\s+)?(.+)$", re.I)
 _PERFORMANCE_HEADER = {"load rating", "working load", "ultimate load", "yield load", "pull out resistance", "pull out rating"}
-_FAMILY_NOISE = {"can", "canco", "size", "reference", "technical", "catalogue", "table", "product", "data", "specification"}
+_SECTION_SUFFIX = re.compile(r"\s*[-–—:|]\s*(?:size reference|technical data|dimensions|specifications?)\s*$", re.I)
+_METRIC_THREAD = re.compile(r"m\s*(\d+(?:\.\d+)?)", re.I)
+_THREAD_LENGTH = re.compile(r"(m\s*\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*(mm)?", re.I)
+_REQUIRED_FIELDS = ("product", "quantity", "unit")
 
 
 class RFQInputError(ValueError):
@@ -75,6 +78,7 @@ class Item:
     values: dict[str, str]
     source: Excerpt | None = None
     review: list[str] = field(default_factory=list)
+    reviewed_quotes: dict[str, str] | None = None
 
 
 def _key(text: str) -> str:
@@ -294,6 +298,8 @@ def _same(requested: str, found: str) -> bool:
     requested, found = _normal(requested), _normal(found)
     if _listed(requested, found) and _listed(found, requested):
         return True
+    if _thread(requested) and _thread(requested) == _thread(found):
+        return True
     numeric = r"(\d+(?:\.\d+)?)\s*(mm|cm|m|in|n|kn|mpa|psi|bar)"
     a, b = re.fullmatch(numeric, requested), re.fullmatch(numeric, found)
     if a and b:
@@ -301,16 +307,79 @@ def _same(requested: str, found: str) -> bool:
     return False
 
 
-def _family(requested: str, evidence: str) -> bool:
-    def words(text: str) -> set[str]:
-        return {word for word in _key(text).split() if word not in _FAMILY_NOISE and not word.isdigit()}
+def _thread(value: str) -> str:
+    match = _METRIC_THREAD.fullmatch(value)
+    return f"M{Decimal(match[1]).normalize():f}" if match else ""
+
+
+def _dimensions(values: dict[str, str]) -> tuple[dict[str, str], set[str], bool]:
+    """Resolve only an explicit metric thread × length pair, with no guesswork across rows."""
+    result = values.copy()
+    inferred = set()
+    pair = _THREAD_LENGTH.fullmatch(result.get("dimensions", ""))
+    if pair:
+        derived = {"thread_diameter": _thread(pair[1]), "length": f"{Decimal(pair[2]).normalize():f} mm"}
+        if any(result.get(key) and not _same(value, result[key]) for key, value in derived.items()):
+            return result, inferred, True
+        for key, value in derived.items():
+            if not result.get(key):
+                result[key] = value
+                inferred.add(key)
+        # The original compound value stays on the report, but it is not
+        # an additional comparison against the same two measurements.
+        result.pop("dimensions")
+    if result.get("thread_diameter"):
+        result["thread_diameter"] = _thread(result["thread_diameter"]) or result["thread_diameter"]
+    return result, inferred, False
+
+
+def _family(requested: str, evidence: str, *, catalogue: str = "") -> bool:
+    def words(text: str) -> list[str]:
+        tokens = _key(text).split()
+        # Normalize common regular plurals without conflating distinct
+        # words like "gas", "glass", and "series" with invented stems.
+        return [token[:-1] if len(token) >= 5 and token.endswith("s")
+                and not token.endswith(("ss", "us", "is", "ies", "es")) else token for token in tokens]
+
     need = words(requested)
+    if catalogue:
+        evidence = _SECTION_SUFFIX.sub("", evidence)
+        evidence = re.sub(r"\s*\([A-Z]{2,8}\)$", "", evidence)
     found = words(evidence)
-    return bool(need and (need == found or (len(need) >= 2 and need <= found)))
+    if not need or len(need) > len(found):
+        return False
+    if not catalogue:
+        return need == found
+    # An enclosing heading may prepend a brand. Do not accept a suffix such
+    # as "tool" or "adapter" as evidence for the requested component.
+    prefix = re.match(r"^([A-Z][A-Z0-9]{2,9})\s+", evidence)
+    return found == need or bool(prefix and len(need) >= 2 and _key(catalogue).startswith(prefix[1].lower())
+                                 and words(evidence[prefix.end():]) == need)
 
 
-def _locate(bench, item: Item, catalogues: list[DocumentRecord]) -> list[Excerpt]:
-    values = item.values
+def _comparison_item(item: Item) -> Item:
+    values = item.values.copy()
+    product = values.get("product", "")
+    # Move a leading metric thread qualifier out of the family phrase.
+    # An explicitly different thread remains a discrepancy.
+    prefix = re.match(r"^(m\d+(?:\.\d+)?)\s+(?=\D)", product, re.I)
+    if not prefix:
+        return item
+    thread = _thread(prefix[1])
+    values["product"] = product[prefix.end():]
+    if not values.get("thread_diameter"):
+        values["thread_diameter"] = thread
+        quotes = item.reviewed_quotes
+        if quotes is not None:
+            quotes = {**quotes, **({"thread_diameter": quotes["product"]} if "product" in quotes else {})}
+        return replace(item, values=values, reviewed_quotes=quotes)
+    if _thread(values["thread_diameter"]) != thread:
+        return item
+    return replace(item, values=values)
+
+
+def _locate(bench, item: Item, catalogues: list[DocumentRecord]) -> tuple[list[Excerpt], bool]:
+    values, _, _ = _dimensions(item.values)
     query = " ".join(values.get(field, "") for field in ("product", "sku", *TECHNICAL))[:1800]
     if not query.strip():
         return [], False
@@ -326,7 +395,7 @@ def _locate(bench, item: Item, catalogues: list[DocumentRecord]) -> list[Excerpt
         for chunk in record.chunks:
             codes = identifiers(chunk.text + " " + chunk.section_label)
             exact = bool(sku and (_normal(sku) in codes or _key(sku) in [_key(col) for col in chunk.table_columns or []]))
-            family = product and _family(product, chunk.section_label)
+            family = product and _family(product, chunk.section_label, catalogue=record.filename)
             if exact and chunk.table_rows:
                 exact_tables.add((record.doc_id, chunk.chunk_id))
             if exact or family:
@@ -352,7 +421,7 @@ def _bindings(item: Item, evidence: list[Excerpt]) -> list[BoundRow]:
         columns = chunk.table_columns or []
         if not columns or not chunk.table_rows:
             continue
-        family = bool(product and _family(product, chunk.section_label))
+        family = bool(product and _family(product, chunk.section_label, catalogue=source.record.filename))
         matrix_positions = [position for position, label in enumerate(columns) if sku and _same(sku, label)]
         if (family and len(matrix_positions) == 1 and len(columns) >= 3
                 and _key(columns[0]) in {"property", "parameter"} and _column(columns[1]) == "unit"):
@@ -394,8 +463,9 @@ def _bindings(item: Item, evidence: list[Excerpt]) -> list[BoundRow]:
                 if field not in TECHNICAL or field in duplicate or not _present(cell):
                     continue
                 values[field] = _qualified(field, columns[index], cell.strip())
-            if values or row_product:
-                rows.append(BoundRow(excerpt, values, exact_sku))
+            normalized, _, inconsistent = _dimensions(values)
+            if (normalized or row_product) and not inconsistent:
+                rows.append(BoundRow(excerpt, normalized, exact_sku))
     return rows
 
 
@@ -418,31 +488,40 @@ def _comparable(field: str, requested: str, found: str) -> bool:
 
 def _assessment(item: Item, bindings: list[BoundRow], register, *, scope_limited: bool = False) -> dict:
     requested = item.values
+    normalized, inferred, inconsistent = _dimensions(requested)
+    compound = "dimensions" in requested and "dimensions" not in normalized
+    missing_dimensions = not requested.keys() & set(DIMENSIONS)
+    required = set(_REQUIRED_FIELDS) | ({"dimensions"} if missing_dimensions else set())
     # Preserve a technical match separately from commercial completeness.
-    checks = {field: requested[field] for field in TECHNICAL if field in requested}
-    exact = next((row for row in bindings if checks and not row.options
+    checks = {field: normalized[field] for field in TECHNICAL if field in normalized}
+    exact = next((row for row in bindings if checks and not inconsistent and not row.options
                   and (not requested.get("sku") or row.exact_sku)
                   and all(field in row.values and _concrete(row.values[field]) and _same(value, row.values[field])
                           for field, value in checks.items())), None)
     rows = []
     customer_source = f"e{item.id[1:]}" if item.source else "email"
     for field, label in FIELDS.items():
-        value = requested.get(field)
+        value = requested.get(field) or (normalized.get(field) if field in inferred else None)
+        comparable = normalized.get(field, value)
         proof = None
         if not value:
-            status = "missing_requirement"
+            status = "missing_requirement" if field in required else "not_specified"
+        elif field == "dimensions" and compound and not exact:
+            status = "provided"
+        elif inconsistent and field in {"dimensions", "thread_diameter", "length"}:
+            status = "engineering_review"
         elif field not in TECHNICAL:
             status = "provided"
         elif exact:
             status, proof = "confirmed_match", exact
         else:
             candidates = [row for row in bindings if field in row.values]
-            equal = next((row for row in candidates if _same(value, row.values[field]) or (
+            equal = next((row for row in candidates if _same(comparable, row.values[field]) or (
                 field != "performance" and _listed(_normal(row.values[field]), _normal(value))
             )), None)
-            range_match = next((row for row in candidates if _in_range(value, row.values[field])), None)
+            range_match = next((row for row in candidates if _in_range(comparable, row.values[field])), None)
             sku_rows = [row for row in candidates if row.exact_sku and not row.options and _concrete(row.values[field])
-                        and _comparable(field, value, row.values[field])]
+                        and _comparable(field, comparable, row.values[field])]
             conflicts = {row.values[field].casefold() for row in sku_rows}
             if range_match:
                 status, proof = "within_range", range_match
@@ -452,15 +531,20 @@ def _assessment(item: Item, bindings: list[BoundRow], register, *, scope_limited
                 status, proof = "conflict", sku_rows[0]
             else:
                 status = "engineering_review" if field == "performance" else "insufficient_evidence"
+        quote_field = "dimensions" if field in inferred else field
+        customer_quote = (item.reviewed_quotes.get(quote_field) if item.reviewed_quotes is not None else item.quote) if value else None
         rows.append({
             "field": field, "label": label, "value": value, "status": status, "ambiguous": False,
-            "customer_source": customer_source if value else None, "customer_quote": item.quote if value else None,
+            "customer_source": customer_source if customer_quote else None, "customer_quote": customer_quote,
+            **({"reviewer_supplied": True} if value and item.reviewed_quotes is not None and not customer_quote else {}),
             "catalogue_source": register(proof.excerpt) if proof else None,
             "catalogue_quote": proof.excerpt.chunk.text if proof else None,
         })
-    questions = [f"Please specify {FIELDS[field].lower()}." for field in ("product", "quantity", "unit") if field not in requested]
-    if not requested.keys() & set(DIMENSIONS):
+    questions = [f"Please specify {FIELDS[field].lower()}." for field in _REQUIRED_FIELDS if field not in requested]
+    if missing_dimensions:
         questions.append("Please supply the required dimensions or length, or confirm they are not specified.")
+    if inconsistent:
+        questions.append("Confirm which thread diameter and length apply. The combined size and separate measurements disagree.")
     questions.extend(item.review)
     engineering = []
     conflicts = [row["label"] for row in rows if row["status"] == "conflict"]
@@ -600,7 +684,8 @@ def _semantic_handoff(bench, items, findings, candidates, citations, register):
     return receipt, notice
 
 
-def analyse_lines(bench, enquiry_text, enquiry_id, catalogue_ids, approved_documents, *, use_composer=False):
+def analyse_lines(bench, enquiry_text, enquiry_id, catalogue_ids, approved_documents, *, use_composer=False,
+                  reviewed: tuple[list[Item], list[str]] | None = None):
     ids = [*catalogue_ids, *([enquiry_id] if enquiry_id else [])]
     with bench.workspace.cloud_access_lock():
         records = {doc_id: bench.get(doc_id).record for doc_id in ids}
@@ -610,8 +695,12 @@ def analyse_lines(bench, enquiry_text, enquiry_id, catalogue_ids, approved_docum
             if approved_documents != {doc_id: record.sha256 for doc_id, record in records.items()}:
                 raise CloudAccessError("Confirm permission for the exact documents selected for this review.")
         enquiry = records.get(enquiry_id)
-        input_warnings = []
-        items = extract_items(enquiry_text, enquiry, warnings=input_warnings)
+        if reviewed is None:
+            input_warnings = []
+            items = extract_items(enquiry_text, enquiry, warnings=input_warnings)
+        else:
+            items, input_warnings = reviewed
+            _count(items)
         if len(input_warnings) > MAX_ITEMS:
             omitted = len(input_warnings) - MAX_ITEMS
             input_warnings = input_warnings[:MAX_ITEMS] + [f"{omitted} additional unassessed excerpts. Check the source document."]
@@ -628,22 +717,24 @@ def analyse_lines(bench, enquiry_text, enquiry_id, catalogue_ids, approved_docum
             if item.source:
                 identifier = f"e{item.id[1:]}"
                 citations[identifier] = item.source.citation(identifier)
-            evidence, scope_limited = _locate(bench, item, catalogues)
-            bound = _bindings(item, evidence)
+            comparison = _comparison_item(item)
+            evidence, scope_limited = _locate(bench, comparison, catalogues)
+            bound = _bindings(comparison, evidence)
 
             def cite(excerpt):
                 identifier = register(excerpt)
                 citations[identifier] = excerpt.citation(identifier)
                 return identifier
 
-            finding = _assessment(item, bound, cite, scope_limited=scope_limited)
+            assessment_values = {**comparison.values, "product": item.values.get("product", "")}
+            finding = _assessment(replace(comparison, values=assessment_values), bound, cite, scope_limited=scope_limited)
             findings.append(finding)
             # Restrict semantic evidence to passages already tied to the item's
             # family or SKU, then prefer excerpts used in deterministic findings.
             unique = {register(row.excerpt): row.excerpt for row in bound}
             preferred = [line["catalogue_source"] for line in finding["requirements"] if line["catalogue_source"]]
             scoped_prose = [excerpt for excerpt in evidence if not excerpt.chunk.table_rows and item.values.get("product")
-                            and _family(item.values["product"], excerpt.chunk.section_label)]
+                            and _family(comparison.values["product"], excerpt.chunk.section_label, catalogue=excerpt.record.filename)]
             prose = {register(excerpt): excerpt for excerpt in scoped_prose}
             combined = unique | prose
             # Related passages stay visible for uncertain fields, even when

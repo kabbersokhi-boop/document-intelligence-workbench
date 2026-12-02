@@ -81,6 +81,57 @@ def question_parts(query: str) -> list[str]:
     return pieces[:4] if len(pieces) > 1 else []
 
 
+
+_TOPIC_LIST = re.compile(
+    r"\b(?:identify|establish|cover(?:ing)?|list|address|report|including)\s+([^.!?\n]+)", re.I,
+)
+_TOPIC_STOP = {
+    "applicable", "available", "described", "documented", "information", "original",
+    "relevant", "requested", "selected", "stated", "option", "options", "alternatives", "variants",
+}
+_DIMENSIONS = re.compile(r"(?<!\w)([a-z]*\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)(?![\d.])", re.I)
+
+
+def dimension_keys(text: str) -> set[tuple[str, str]]:
+    return set(_DIMENSIONS.findall(text.casefold()))
+
+
+def requested_topics(question: str) -> list[str]:
+    """Recognize explicit topic lists without splitting a product specification."""
+    for match in _TOPIC_LIST.finditer(question):
+        listing = match[1]
+        if "," not in listing:
+            continue
+        parts = re.split(r",\s*(?:and\s+)?|\s+and\s+(?=[a-z])", listing, flags=re.I)
+        topics = [part.strip() for part in parts if topic_terms(part)]
+        if len(topics) >= 3:
+            return topics[:8]
+    return []
+
+
+def topic_terms(text: str) -> set[str]:
+    words = query_terms(text) - _TOPIC_STOP
+    return {word[:-1] if len(word) > 4 and word.endswith("s") and not word.endswith("ss") else word
+            for word in words if word.isalpha() or any(char.isalpha() for char in word)}
+
+
+def topic_overlap(terms: set[str], chunk: Chunk) -> int:
+    return len(terms & topic_terms(f"{chunk.section_label} {chunk.text}"))
+
+
+def topic_neighbors(anchor: Hit, record: DocumentRecord) -> list[Hit]:
+    """Supply adjacent same-page blocks when a topic asks for a list or sequence."""
+    for index, chunk in enumerate(record.chunks):
+        if chunk.chunk_id == anchor.chunk.chunk_id:
+            return [
+                Hit(neighbor, 0.0, None, None, doc_id=anchor.doc_id, filename=anchor.filename)
+                for neighbor in record.chunks[max(index - 1, 0):index + 3]
+                if neighbor is not chunk and neighbor.page_start == chunk.page_start
+                and neighbor.page_end == chunk.page_end
+            ]
+    return []
+
+
 def compare_requested(question: str) -> bool:
     return bool(_COMPARE.search(question))
 

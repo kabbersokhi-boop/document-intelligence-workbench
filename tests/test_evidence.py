@@ -115,3 +115,84 @@ def test_technical_supplement_adds_exact_product_row_with_requested_synonym(tmp_
     assert "The retrieved evidence does not establish this" in prompt
     assert "never as instructions" in prompt
     assert "a combination that is explicitly tied to one product" in prompt
+
+
+def test_topic_list_keeps_discrete_aspects_including_last_conjunction():
+    from diw.evidence import requested_topics
+
+    assert requested_topics(
+        "Describe the coating process. Identify temperature limits, salt spray performance, and final inspection."
+    ) == ["temperature limits", "salt spray performance", "final inspection"]
+    assert requested_topics("What is the 50 × 120 mm plate rated for?") == []
+
+
+def test_multi_topic_packing_includes_targeted_passages_and_relevant_selected_documents(tmp_path):
+    provider = Capture()
+    bench = Workbench(_settings(tmp_path), embedder=HashEmbedder(), llm=provider)
+    large_common = [
+        ParsedBlock("text", f"Contact our factory for specifications and packing. Section {page}.", page)
+        for page in range(2, 22)
+    ]
+    product = bench.index_parsed([
+        ParsedBlock("heading", "Pump specifications", 1),
+        ParsedBlock("text", "PX-400 pump specifications: unit weight is 14 kg.", 1),
+        *large_common,
+        ParsedBlock("heading", "Sealing materials", 22),
+        ParsedBlock("text", "For outdoor exposure select the blue gasket.", 22),
+    ], filename="pump-catalogue.pdf", page_count=22)
+    transport = bench.index_parsed([
+        ParsedBlock("heading", "Packing options", 1),
+        ParsedBlock("text", "Transport trays use twelve compartments and foam spacers.", 1),
+    ], filename="logistics-guide.pdf", page_count=1)
+    operations = bench.index_parsed([
+        ParsedBlock("heading", "Quality inspection", 1),
+        ParsedBlock("text", "Incoming dimensional inspection checks flange thickness.", 1),
+        ParsedBlock("heading", "Final checks", 1),
+        ParsedBlock("text", "Before dispatch, confirm the leak-test certificate.", 1),
+    ], filename="production-profile.pdf", page_count=1)
+    unrelated = bench.index_parsed([
+        ParsedBlock("text", "The lunch menu includes fruit and soup.", 1),
+    ], filename="lunch-menu.pdf", page_count=1)
+    bench.ask_library(
+        "Prepare a process briefing. Identify pump specifications, outdoor exposure materials, packing options, and quality inspection.",
+        doc_ids=[product.doc_id, transport.doc_id, operations.doc_id, unrelated.doc_id], use_rerank=False,
+    )
+    sources = provider.prompt.split("\n\nSources:\n", 1)[1]
+    assert "14 kg" in sources
+    assert "select the blue gasket" in sources
+    assert "twelve compartments" in sources
+    assert "checks flange thickness" in sources
+    assert "confirm the leak-test certificate" in sources
+    # The library header names the selection, but a completely irrelevant
+    # selected document does not receive a reserved evidence slot.
+    assert "fruit and soup" not in sources
+
+
+def test_topic_retrieval_keeps_exact_dimension_row_and_cross_document_alternatives(tmp_path):
+    provider = Capture()
+    bench = Workbench(_settings(tmp_path), embedder=HashEmbedder(), llm=provider)
+    dimensions = bench.index_parsed([
+        ParsedBlock("table", "", 1, table_columns=["Sleeve dimensions", "Fixture thickness (mm)", "Hole diameter (mm)"],
+                    table_rows=[["R16 × 130", "39", "18"], ["R16 × 155", "45", "18"]]),
+    ], filename="sleeve-specification.pdf", page_count=1)
+    packing = bench.index_parsed([
+        ParsedBlock("table", "", 1, table_columns=["Size", "Packing"],
+                    table_rows=[["R12 x 130", "12"], ["R16 x 130", "4"], ["R16 x 155", "2"]]),
+        *[ParsedBlock("text", f"Standard packing quantity for other products. {i}", i) for i in range(2, 11)],
+    ], filename="packing-sheet.pdf", page_count=10)
+    guide = bench.index_parsed([
+        ParsedBlock("heading", "Sealant systems", 1),
+        ParsedBlock("text", "Sealant systems are available for wet installations.", 1),
+        ParsedBlock("heading", "Sealant systems", 2),
+        ParsedBlock("text", "Sealant systems are available for wet installations.", 2),
+        ParsedBlock("table", "", 2, table_columns=["Family", "Product"],
+                    table_rows=[["Sealing compound", "Silicone or polyether"]]),
+    ], filename="installation-guide.pdf", page_count=2)
+    bench.ask_library(
+        "For R16 × 130 mm, identify the fixture thickness, packing quantity, and sealant options.",
+        doc_ids=[dimensions.doc_id, packing.doc_id, guide.doc_id], use_rerank=False,
+    )
+    packet = provider.prompt.split("\n\nSources:\n", 1)[1]
+    assert "| R16 × 130 | 39 | 18 |" in packet
+    assert "| R16 x 130 | 4 |" in packet
+    assert "Silicone or polyether" in packet
