@@ -1,8 +1,25 @@
 # Document Intelligence Workbench
 
-**Document intelligence and evidence-backed business workflows.**
+**Turn technical catalogues, customer enquiries and business PDFs into reviewable decisions backed by source evidence.**
 
-Document Intelligence Workbench is a local-first PDF workspace for finding information, extracting structured records and reviewing requirements across business documents. It combines retrieval-augmented generation (RAG), document layout analysis and deterministic checks. The application is a working single-workspace prototype, not a hosted enterprise service.
+Document Intelligence Workbench is a local-first RAG application for manufacturing, industrial distribution, procurement and document-heavy business operations. It combines document layout analysis, hybrid retrieval, source citations and deterministic validation to help people find technical specifications, assess requests for quotation (RFQs), extract structured records and reconcile commercial documents.
+
+The application is a working single-workspace prototype, not a hosted enterprise service or a claim of production customer adoption.
+
+## Start here: review an industrial RFQ
+
+A sales or procurement employee often has to read a customer enquiry, search multiple technical catalogues, compare exact product configurations, and flag missing or incompatible specifications before forwarding the request for review. This workbench assists that process without pretending to authorize a quote.
+
+1. Upload a technical catalogue and customer enquiry or bill of quantities (BOQ).
+2. Inspect indexed pages and tables, then open **Workflows → RFQ Intelligence** and select the relevant documents.
+3. Review each requested item's documented configuration, conflicting requirements and missing evidence separately, with page-linked source citations.
+4. Export the report for human review. When a specification cannot be established from the indexed evidence, the system flags it rather than treating it as confirmed.
+
+**Reproduce the example:** [sample technical catalogue](samples/rfq/independent-boq-catalogue.pdf) · [sample multi-line BOQ](samples/rfq/independent-multiline-boq.pdf) · [row-level regression test](tests/test_rfq_lines.py).
+
+The independent five-line test fixture specifies two confirmed configurations, a conflict, an engineering-review case and a missing-requirement case. The regression test checks row-specific evidence, quantities, units and persisted reports; these are fixture-level expectations, not measured business outcomes. Core multi-item assessment is deterministic and can run without a generative model.
+
+**Data boundary:** The tracked catalogue and enquiry PDFs are independent fictional fixtures. External supplier catalogues and uploaded documents are not distributed with this repository; the local `data/` directory is ignored by Git. Use only documents you are authorized to process and share.
 
 ## Capabilities
 
@@ -129,6 +146,8 @@ npm run build
 ```
 
 The suite covers document parsing, table-aware chunking, retrieval, evidence binding, classification correction, numerical validation, API behaviour, provider recovery, RFQ line isolation and reconciliation. Some tests use deterministic fixtures or mock providers. Live-provider evaluation scripts require separately configured credentials and may consume usage.
+
+For an engineering review, inspect [retrieval evaluation](scripts/eval_retrieval_bge.py), [RFQ line isolation](tests/test_rfq_lines.py), [evidence validation](tests/test_evidence.py), [provider fallback tests](tests/test_generation.py) and [invoice reconciliation](tests/test_reconciliation.py). These checks are intended to expose retrieval or grounding regressions rather than infer correctness from fluent answers.
 
 ## Scope and limitations
 
