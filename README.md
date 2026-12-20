@@ -1,38 +1,24 @@
 # Document Intelligence Workbench
 
-**Turn technical catalogues, customer enquiries and business PDFs into reviewable decisions backed by source evidence.**
+**Industrial procurement teams need to compare multi-line requests against technical catalogues without losing the evidence behind each decision.** Document Intelligence Workbench indexes PDFs, retrieves page-level evidence and assesses RFQ requirements against documented configurations. Its local-first workspace combines retrieval-augmented generation (RAG), document layout analysis and deterministic checks; reviewers can inspect matches, conflicts and missing evidence before making a decision.
 
-Document Intelligence Workbench is a local-first RAG application for manufacturing, industrial distribution, procurement and document-heavy business operations. It combines document layout analysis, hybrid retrieval, source citations and deterministic validation to help people find technical specifications, assess requests for quotation (RFQs), extract structured records and reconcile commercial documents.
+## Review the application
 
-The application is a working single-workspace prototype, not a hosted enterprise service or a claim of production customer adoption.
+**Document Library.** Index digital or scanned PDFs locally and inspect page coverage. The workspace below contains only the three synthetic procurement fixtures used for this demo.
 
-## Start here: review an industrial RFQ
+![Document Library showing the indexed technical catalogue, manufacturing catalogue and customer BOQ](docs/screenshots/document-library.png)
 
-A sales or procurement employee often has to read a customer enquiry, search multiple technical catalogues, compare exact product configurations, and flag missing or incompatible specifications before forwarding the request for review. This workbench assists that process without pretending to authorize a quote.
+**Document Analyst.** Ask a question over selected PDFs. Numbered citations resolve to retrieved chunks and open the original PDF at the cited page with a highlight where source coordinates are available.
 
-1. Upload a technical catalogue and customer enquiry or bill of quantities (BOQ).
-2. Inspect indexed pages and tables, then open **Workflows → RFQ Intelligence** and select the relevant documents.
-3. Review each requested item's documented configuration, conflicting requirements and missing evidence separately, with page-linked source citations.
-4. Export the report for human review. When a specification cannot be established from the indexed evidence, the system flags it rather than treating it as confirmed.
+![Document Analyst answering a catalogue question with a page 1 citation and the source PDF open](docs/screenshots/grounded-answer.png)
 
-**Reproduce the example:** [sample technical catalogue](samples/rfq/independent-boq-catalogue.pdf) · [sample multi-line BOQ](samples/rfq/independent-multiline-boq.pdf) · [row-level regression test](tests/test_rfq_lines.py).
+*The answer was generated locally by Qwen2.5-1.5B-Instruct through the existing OpenAI-compatible adapter. The interface footer still uses its default Composer wording.*
 
-The independent five-line test fixture specifies two confirmed configurations, a conflict, an engineering-review case and a missing-requirement case. The regression test checks row-specific evidence, quantities, units and persisted reports; these are fixture-level expectations, not measured business outcomes. Core multi-item assessment is deterministic and can run without a generative model.
+**RFQ Intelligence.** The deterministic workflow assesses each BOQ line independently. Exact configurations require one supporting catalogue row, so specifications from different variants cannot be combined to create a match. In this local run, two lines matched, one conflicted on grade, one lacked evidence for the requested radial load, and one needed a customer dimension.
 
-**Data boundary:** The tracked catalogue and enquiry PDFs are independent fictional fixtures. External supplier catalogues and uploaded documents are not distributed with this repository; the local `data/` directory is ignored by Git. Use only documents you are authorized to process and share.
+![Local RFQ review showing five BOQ lines, documented configurations, a grade conflict and a missing load rating](docs/screenshots/rfq-assessment.png)
 
-## Capabilities
-
-| Workspace | Capability |
-| --- | --- |
-| Document Library | Upload digital and scanned PDFs; inspect page coverage, classify documents, correct classifications without reindexing, and search locally. |
-| Document Analyst | Ask contextual questions across selected documents with page-linked citations and saved answers. |
-| Extraction Studio | Summarize documents, extract cited fields, inspect original table grids and export structured results. |
-| Document checklist | Run type-specific extraction and evidence validation, with accepted and review-required fields. |
-| Invoice reconciliation | Compare an invoice, purchase order and contract using explicit references, quantities, currencies and unit prices. |
-| RFQ Intelligence | Review single-item enquiries or multi-item bills of quantities against technical catalogues; distinguish exact documented configurations, listed options, conflicts and missing evidence. Export and reopen review reports. |
-
-RFQ assessments are technical evidence reviews, not stock checks, engineering approvals or authorization to quote. Invoice reconciliation and the core multi-item RFQ assessment run locally without generative inference. Optional LLM assistance can support an engineering handoff.
+Invoice reconciliation also runs locally. It joins invoice, purchase order and contract records using explicit references and flags differences in quantities, currencies and unit prices. The workbench also supports cited field extraction, document summaries and type-specific validation.
 
 ## Architecture
 
@@ -51,11 +37,11 @@ flowchart TD
   V --> UI
 ```
 
-- **Ingestion:** direct text extraction for straightforward digital pages; Docling layout recognition, OCR and table structure recognition for complex pages. Parsing records readable, blank, failed and unprocessed pages. Tables retain column labels and row boundaries.
+- **Ingestion:** direct text extraction for straightforward digital pages; Docling handles layout recognition, per-page OCR and TableFormer grid extraction for complex pages. Section-aware chunking preserves table row boundaries and repeats headers when a table spans chunks. The index records readable, blank, failed and unprocessed pages.
 - **Retrieval:** BAAI/bge-small-en-v1.5 embeddings, exact similarity over normalized NumPy vectors, BM25 keyword matching, reciprocal rank fusion, and an optional MiniLM cross-encoder. Explicit identifiers, requested pages and paired cross-document evidence help retrieve technical facts.
-- **Grounding:** retrieved chunks carry document identity, page and section metadata, table cells and available bounding boxes. The browser opens the original PDF at a cited page and highlights evidence where coordinates are available. Citation existence does not guarantee correct interpretation.
-- **Persistence:** original PDFs, indexes, metadata, approvals and workflow records are stored locally. There is no dedicated vector database. Atomic index writes and memory-mapped vector files support repeated queries without re-embedding.
-- **Inference:** configurable Groq, xAI and Cursor Composer adapters. The document pipeline is independent of the generation provider. With Composer, selected excerpts and questions are submitted to a dedicated configured cloud agent; the local ledger records run state and saved results.
+- **Grounding:** retrieved chunks carry document identity, page and section metadata, table cells and available bounding boxes. Answer citations are checked against the context actually supplied to the model. Structured workflows also check quotations and numerical values against cited evidence.
+- **Local storage:** PDF parsing, embeddings, indexes and deterministic workflows run on the same machine. PDFs and results stay in the workspace directory, with atomic metadata writes and memory-mapped NumPy vectors for repeat queries.
+- **Inference:** configurable Groq, xAI and Cursor Composer adapters. The document pipeline is independent of the generation provider. Cloud inference sends the user’s question or instruction and bounded evidence excerpts to the configured provider. Composer uses a dedicated configured cloud agent and checks document authorization. Provider credentials stay server-side.
 
 ## Getting started
 
@@ -71,7 +57,7 @@ pip install -e ".[dev]"
 cp .env.example .env
 ```
 
-Configure the generation provider in the server-side `.env` if you intend to use generative analysis. Upload, indexing, local search and deterministic workflows do not require an inference API key.
+Configure the generation provider in the server-side `.env` for generative analysis. Upload, indexing, local search and deterministic workflows run without an inference API key. Set `DIW_DATA_DIR` to an empty directory to reproduce the demo in a clean workspace.
 
 Run the backend (one model-owning process):
 
@@ -98,12 +84,13 @@ See [`.env.example`](.env.example) for supported settings.
 | --- | --- |
 | `DIW_LLM_PROVIDER` | Choose `groq` (default), `xai` or `cursor_composer`. |
 | `GROQ_API_KEY`, `XAI_API_KEY` | Server-side provider credentials. Choose a model your account can access. |
+| `XAI_BASE_URL`, `XAI_MODEL` | Point the OpenAI-compatible adapter at a model endpoint. The Analyst screenshot uses a local llama.cpp server. |
 | `DIW_DATA_DIR` | Local workspace directory (default `data/`). |
 | `DIW_EMBED_MODEL`, `DIW_RERANK` | Embedding model and optional reranking. |
 | `DIW_MAX_PAGES`, `DIW_MAX_UPLOAD_MB` | Default upload limits: 500 pages and 100 MB. |
 | `DIW_CURSOR_AI_ALWAYS_ON` | Workspace-wide Composer access; leave disabled for explicit per-document authorization. |
 
-For Composer, configure the dedicated no-repository agent, environment, credentials and review flags described in the example environment. Keep secrets on the server. Review inherited access and MCP configuration before enabling the adapter. A cloud coding agent is not a hardened enterprise inference boundary; only submit authorized content.
+For Composer, configure the dedicated no-repository agent and review its inherited access and MCP settings. Submit only authorized content.
 
 ### Streamlit alternative
 
@@ -115,18 +102,20 @@ python -m streamlit run app/streamlit_app.py --server.address 127.0.0.1 --server
 
 ## Example datasets
 
-The fictional business datasets are provided for reproducible evaluation, not as real customer transactions.
+The tracked business fixtures are synthetic and support reproducible evaluation. The local `data/` directory is ignored by Git and holds uploaded documents, indexes and saved results.
 
 | Use case | Files |
 | --- | --- |
 | Document analysis | [Services agreement](samples/services_agreement.pdf), [scanned notice](samples/scanned_notice.pdf), [Helios corpus](samples/corpus/) |
 | Invoice reconciliation | [Northstar invoice, purchase order and contract](samples/reconciliation/) |
-| Single-item RFQ | [Independent technical catalogue and enquiry examples](samples/rfq/) |
+| Single-item RFQ | [Independent technical catalogue](samples/rfq/independent-technical-catalogue.pdf) and [enquiry examples](samples/rfq/) |
 | Multi-item RFQ | [Manufacturing catalogue](samples/rfq/independent-boq-catalogue.pdf) and [customer BOQ](samples/rfq/independent-multiline-boq.pdf) |
 
 For reconciliation, upload the three Northstar PDFs, select their respective roles under **Workflows → Invoice reconciliation**, and choose **Compare documents**. The fixture contains a unit-price discrepancy and a quantity discrepancy.
 
-For multi-item RFQ, upload the independent BOQ catalogue and the customer BOQ. Under **Workflows → RFQ Intelligence**, select **Multi-item RFQ / BOQ**, choose the indexed enquiry and catalogue, and run the local review. The examples exercise documented configurations, conflicting specifications and missing evidence.
+To reproduce the Analyst example, index the independent technical catalogue, select it in Document Analyst, and ask for the GR-240 material, dimension and finish. Open the cited first page to compare the answer with the table.
+
+For multi-item RFQ, upload the independent BOQ catalogue and the customer BOQ. Under **Workflows → RFQ Intelligence**, select **Multi-item RFQ / BOQ**, choose the indexed enquiry and catalogue, and run the local review. The examples exercise documented configurations, conflicting specifications and missing evidence. The [RFQ regression tests](tests/test_rfq_lines.py) check row-level evidence, quantities, units and persisted reports.
 
 The corpus also includes the upstream [Docling technical report](https://arxiv.org/abs/2408.09869) for real-document parsing evaluation. It is distinct from the synthetic business fixtures.
 
@@ -145,18 +134,13 @@ npm run check
 npm run build
 ```
 
-The suite covers document parsing, table-aware chunking, retrieval, evidence binding, classification correction, numerical validation, API behaviour, provider recovery, RFQ line isolation and reconciliation. Some tests use deterministic fixtures or mock providers. Live-provider evaluation scripts require separately configured credentials and may consume usage.
+Retrieval evaluations check expected facts, pages and chunk types in the returned candidates. The regression suite covers parsing, table chunking, citation validation, numerical checks, API behavior, provider recovery, RFQ line isolation and reconciliation. Some tests use deterministic fixtures or mock providers. Live-provider evaluation scripts require separately configured credentials and may consume usage. See the [BGE retrieval evaluation](scripts/eval_retrieval_bge.py), [evidence validation tests](tests/test_evidence.py), [provider fallback tests](tests/test_generation.py) and [invoice reconciliation tests](tests/test_reconciliation.py).
 
-For an engineering review, inspect [retrieval evaluation](scripts/eval_retrieval_bge.py), [RFQ line isolation](tests/test_rfq_lines.py), [evidence validation](tests/test_evidence.py), [provider fallback tests](tests/test_generation.py) and [invoice reconciliation](tests/test_reconciliation.py). These checks are intended to expose retrieval or grounding regressions rather than infer correctness from fluent answers.
+## Deployment Scope
 
-## Scope and limitations
-
-- PDF indexing and extraction are resource-dependent. Scans, complex layouts and malformed tables may need manual review; a page limit is not a throughput guarantee.
-- Multi-item RFQ is limited to ten items and four catalogues per review. Ambiguous prose may require explicit numbering or bullets. Exact configurations require supporting indexed table evidence.
-- Retrieval is bounded; missing evidence does not prove that a specification is absent from the entire document. Long summaries can omit details.
-- Structured extraction and citation validation reduce unsupported claims but cannot guarantee semantic accuracy. Review critical technical, financial and compliance conclusions against the source.
-- The invoice workflow compares indexed invoice, order and contract records; it does not approve payment or perform goods-receipt matching. RFQ does not query real inventory, certify manufacturability, calculate quotations or authorize sales.
-- The application is designed for a trusted localhost workspace. A multi-user deployment requires authentication and role-based access, tenant isolation, encrypted storage, audited provider boundaries, scalable indexing, worker queues and operational monitoring. No cloud deployment or ERP integration is included.
+- Designed for a trusted localhost workspace. A multi-user deployment requires authentication, tenant isolation, controlled provider access, background processing and operational monitoring.
+- PDF layout, OCR and retrieval can miss evidence. Long summaries may omit details. Review critical findings against the source, especially scanned or complex tables.
+- A multi-item review accepts up to ten lines and four catalogues. RFQ supports technical review, while engineering approval, inventory and quoting remain outside the workflow. Reconciliation checks source records, with payment approval and goods receipt handled separately.
 
 ## Repository structure
 
